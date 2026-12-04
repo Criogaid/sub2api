@@ -411,7 +411,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	instructions := gjson.GetBytes(body, "instructions")
 	instructionsEmpty := !instructions.Exists() || instructions.Type != gjson.String || strings.TrimSpace(instructions.String()) == ""
-	if instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses {
+	// compact 保留顶层 instructions，在此补默认提示词；developer 输入已自带官方 Codex 基础提示词时不补，避免重复。
+	// 非 compact 请求由出站 moveCodexInstructionsToInput 统一补齐。
+	keepClientCodexBasePrompt := instructionsEmpty && codexInputHasOfficialBasePrompt(body)
+	if isCompactRequest && instructionsEmpty && account.UsesOpenAICodexProtocol() && !compatMessagesBridge && !nativeCNResponses && !keepClientCodexBasePrompt {
 		markPatchSet("instructions", defaultCodexSynthInstructions(upstreamModel))
 	}
 	if billingModel != requestedModel {
@@ -547,6 +550,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			codexResult = applyCodexOAuthTransformWithOptions(decoded, codexOAuthTransformOptions{
 				IsCodexCLI:                          isCodexCLI,
 				IsCompact:                           isCompactRequest,
+				SkipDefaultInstructions:             keepClientCodexBasePrompt,
 				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,
 				ResponsesLite:                       responsesLite,
 			})
@@ -722,6 +726,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			input,
 			strings.TrimSpace(firstNonEmptyString(decoded["previous_response_id"])) != "",
 		) {
+			markDecodedModified()
+		}
+		if !isCompactRequest && moveCodexInstructionsToInput(decoded, codexOutboundBasePrompt(account, firstNonEmptyString(decoded["model"]))) {
 			markDecodedModified()
 		}
 	}
