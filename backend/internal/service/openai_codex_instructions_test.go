@@ -111,8 +111,49 @@ func TestMoveCodexInstructionsToInput_Prefix(t *testing.T) {
 			mapBody, err := json.Marshal(reqBody)
 			require.NoError(t, err)
 			require.JSONEq(t, tc.want, string(mapBody))
+
+			rawBody, err := moveCodexInstructionsToInputRaw([]byte(tc.body), tc.base)
+			require.NoError(t, err)
+			require.JSONEq(t, string(mapBody), string(rawBody))
+			if !tc.wantModified {
+				require.Equal(t, tc.body, string(rawBody))
+			}
 		})
 	}
+}
+
+func TestRewriteCodexSystemMessagesToDeveloperRaw(t *testing.T) {
+	const (
+		user         = `{"content": "Hi", "type":"message","role":"user"}`
+		assistant    = `{"role":"assistant", "content":[{"text":"Hi","type":"output_text"}],"type":"message"}`
+		arrayContent = `[{"text": "Keep this formatting", "type":"input_text"}]`
+		body         = `{"input":[` + user + `,` +
+			`{"type":"message","role":"system","content":"First rule"},` +
+			`{"type":"message","content":` + arrayContent + `,"role":"system"},` + assistant + `,` +
+			`{"content":"\uD800\u0041","role":"system"}]}`
+	)
+	var reqBody map[string]any
+	require.NoError(t, json.Unmarshal([]byte(body), &reqBody))
+	require.True(t, rewriteCodexSystemMessagesToDeveloper(reqBody))
+	mapBody, err := json.Marshal(reqBody)
+	require.NoError(t, err)
+
+	rawBody, err := rewriteCodexSystemMessagesToDeveloperRaw([]byte(body))
+	require.NoError(t, err)
+	require.JSONEq(t, string(mapBody), string(rawBody))
+
+	items := gjson.GetBytes(rawBody, "input").Array()
+	require.Len(t, items, 5)
+	require.Equal(t, user, items[0].Raw)
+	require.Equal(t, arrayContent, items[2].Get("content").Raw)
+	require.Equal(t, assistant, items[3].Raw)
+}
+
+func TestRewriteCodexSystemMessagesToDeveloperRaw_LeavesObjectInputUnchanged(t *testing.T) {
+	body := []byte(`{"input":{"0":{"type":"message", "role":"system", "content":"Leave this alone"}}}`)
+	rawBody, err := rewriteCodexSystemMessagesToDeveloperRaw(body)
+	require.NoError(t, err)
+	require.Equal(t, string(body), string(rawBody))
 }
 
 func TestCodexOutboundBasePrompt_NativeCNResponses(t *testing.T) {
