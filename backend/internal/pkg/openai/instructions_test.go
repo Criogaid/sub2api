@@ -60,3 +60,19 @@ func TestCodexBaseInstructionsForModel(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexBaseInstructionsForModel_AutoReviewUsesGPT56(t *testing.T) {
+	got := CodexBaseInstructionsForModel("codex-auto-review")
+	if got == DefaultInstructions {
+		t.Fatal("codex-auto-review received the default GPT-5-Codex prompt, want the GPT-5.6 prompt")
+	}
+	if got != instructionsGPT56 {
+		t.Errorf("codex-auto-review did not receive the exact bundled GPT-5.6 prompt (first line: %q)", firstLine(got))
+	}
+}
+
+func TestCodexBaseInstructionsForModel_OtherCodexModelKeepsDefault(t *testing.T) {
+	if got := CodexBaseInstructionsForModel("gpt-5.3-codex"); got != DefaultInstructions {
+		t.Errorf("gpt-5.3-codex did not receive the exact default GPT-5-Codex prompt (first line: %q)", firstLine(got))
+	}
+}
