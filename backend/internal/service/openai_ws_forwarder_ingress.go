@@ -403,6 +403,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			normalized = next
 		}
 		SetOpsUpstreamModel(c, upstreamModel)
+		// 在模型映射之后执行，按最终上游模型补齐官方基础提示词。
+		if account.UsesOpenAICodexProtocol() &&
+			(gjson.GetBytes(normalized, "instructions").Exists() || gjson.GetBytes(normalized, `input.#(role=="system")`).Exists() ||
+				strings.TrimSpace(gjson.GetBytes(normalized, "previous_response_id").String()) == "") {
+			rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, normalized)
+			if rewriteErr != nil {
+				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
+			}
+			normalized = rewritten
+		}
 		if isCodexCLI && codexImageGenerationExplicitToolPolicy == codexImageGenerationExplicitToolPolicyStrip {
 			if stripped, changed, stripErr := stripOpenAIImageGenerationToolsFromRawPayload(normalized); stripErr != nil {
 				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", stripErr)
