@@ -1191,6 +1191,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		// retry below can prove this attempt wrote nothing (keepalive comments are
 		// excluded, matching the first-output failover accounting).
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+		currentOpenAITextTiming(c).attempt("http", account.ID)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {

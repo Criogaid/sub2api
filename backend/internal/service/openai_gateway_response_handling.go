@@ -125,6 +125,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	var firstTokenMs *int
+	timing := currentOpenAITextTiming(c)
 	ttftMode := s.openAITTFTMode(ctx)
 	firstOutputProgressObserved := false
 	bufferedWriter := bufio.NewWriterSize(w, 4*1024)
@@ -160,6 +161,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 		}
 		flusher.Flush()
+		timing.flush()
 		return nil
 	}
 
@@ -678,6 +680,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			// 只有正文明确声明的文本增量才可跳过完成事件处理。无 type 的裸事件仍可能携带搜索结果。
 			textDelta := eventType == "response.output_text.delta" && (pendingSSEEventType == "" || gjson.Get(data, "type").String() == eventType)
+			timing.observe(eventType, dataBytes)
 			if !textDelta {
 				if normalizedData, normalized := normalizeCompletedImageGenerationStatus(dataBytes); normalized {
 					dataBytes = normalizedData
