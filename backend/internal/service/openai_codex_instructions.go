@@ -120,7 +120,7 @@ func appendCodexDeveloperMessageToInput(reqBody map[string]any, text, marker str
 	if !ok {
 		return false
 	}
-	if marker != "" && inputContainsText(input, marker) {
+	if marker != "" && codexInstructionsContainText(reqBody, input, marker) {
 		return false
 	}
 	at := 0
@@ -137,6 +137,26 @@ func appendCodexDeveloperMessageToInput(reqBody map[string]any, text, marker str
 	}
 	reqBody["input"] = slices.Insert(input, at, any(newCodexDeveloperInputMessage(text)))
 	return true
+}
+
+func codexInstructionsContainText(reqBody map[string]any, input []any, marker string) bool {
+	instructions, _ := reqBody["instructions"].(string)
+	if strings.Contains(instructions, marker) {
+		return true
+	}
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		if item["role"] != "developer" && item["role"] != "system" {
+			continue
+		}
+		if itemType, hasType := item["type"]; hasType && itemType != "message" {
+			continue
+		}
+		if strings.Contains(extractTextFromContent(item["content"]), marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // rewriteCodexSystemMessagesToDeveloper rewrites role:"system" items in input
@@ -156,6 +176,7 @@ func rewriteCodexSystemMessagesToDeveloper(reqBody map[string]any) bool {
 		for key, value := range codexSystemMessageDeveloperFields(hasType, m["content"]) {
 			m[key] = value
 		}
+		normalizeCodexSystemTextParts(m["content"])
 		modified = true
 	}
 	return modified
@@ -173,6 +194,22 @@ func codexSystemMessageDeveloperFields(hasType bool, content any) map[string]any
 		fields["content"] = []any{map[string]any{"type": "input_text", "text": text}}
 	}
 	return fields
+}
+
+func isCodexLegacyTextPart(partType string, hasStringText bool) bool {
+	return partType == "text" && hasStringText
+}
+
+func normalizeCodexSystemTextParts(content any) {
+	parts, _ := content.([]any)
+	for _, raw := range parts {
+		part, _ := raw.(map[string]any)
+		partType, _ := part["type"].(string)
+		_, hasStringText := part["text"].(string)
+		if isCodexLegacyTextPart(partType, hasStringText) {
+			part["type"] = "input_text"
+		}
+	}
 }
 
 // moveCodexInstructionsToInput prepends official basePrompt and non-empty

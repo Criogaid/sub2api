@@ -66,35 +66,96 @@ func rewriteCodexSystemItemRaw(item gjson.Result, index int) (string, error) {
 		}
 		itemBytes = next
 	}
+	parts := item.Get("content")
+	if parts.IsArray() {
+		var rewriteErr error
+		parts.ForEach(func(key, part gjson.Result) bool {
+			if !isCodexLegacyTextPart(part.Get("type").String(), part.Get("text").Type == gjson.String) {
+				return true
+			}
+			path := fmt.Sprintf("content.%d.type", key.Int())
+			next, err := sjson.SetBytes(itemBytes, path, "input_text")
+			if err != nil {
+				rewriteErr = fmt.Errorf("rewrite codex system message input.%d.%s: %w", index, path, err)
+				return false
+			}
+			itemBytes = next
+			return true
+		})
+		if rewriteErr != nil {
+			return "", rewriteErr
+		}
+	}
 	return string(itemBytes), nil
 }
 
-// applyCodexRawInputItems replaces body's input array in a single allocation
-// when input is a unique array field, falling back to sjson.SetRawBytes when
-// input is absent, non-array, or preceded by duplicate top-level keys.
-func applyCodexRawInputItems(body []byte, items []string) ([]byte, error) {
-	root := parseRawJSONView(body)
-	input := root.Get("input")
-	if input.IsArray() && input.Index > 0 && input.Index+len(input.Raw) <= len(body) && !hasDuplicateJSONObjectKeys(root) {
-		return replaceOpenAIRawInput(body, input, items), nil
+// 直接复用客户端字符串的 JSON 表示，让 HTTP 和 WS 重放保留相同的转义。
+func codexRawUserMessage(input gjson.Result) string {
+	if input.Type != gjson.String || strings.TrimSpace(input.String()) == "" {
+		return ""
 	}
-	size := 2
-	for i, item := range items {
-		size += len(item)
-		if i > 0 {
-			size++
+	return `{"type":"message","role":"user","content":` + input.Raw + `}`
+}
+
+// rewriteCodexRawInputArray 保留 input 内的原有分隔符及未改写项的字节。
+func rewriteCodexRawInputArray(body []byte, input gjson.Result, at int, prefix string) ([]byte, error) {
+	type inputEdit struct {
+		start, end int
+		text       string
+	}
+	var edits []inputEdit
+	size := len(input.Raw)
+	index, lastEnd := 0, 1
+	var rewriteErr error
+	gjson.Parse(input.Raw).ForEach(func(_, item gjson.Result) bool {
+		if index == at && prefix != "" {
+			edits = append(edits, inputEdit{item.Index, item.Index, prefix + ","})
+			size += len(prefix) + 1
 		}
-	}
-	rawArray := make([]byte, 0, size)
-	rawArray = append(rawArray, '[')
-	for i, item := range items {
-		if i > 0 {
-			rawArray = append(rawArray, ',')
+		lastEnd = item.Index + len(item.Raw)
+		if item.IsObject() && item.Get("role").String() == "system" {
+			var rewritten string
+			rewritten, rewriteErr = rewriteCodexSystemItemRaw(item, index)
+			if rewriteErr != nil {
+				return false
+			}
+			edits = append(edits, inputEdit{item.Index, lastEnd, rewritten})
+			size += len(rewritten) - len(item.Raw)
 		}
-		rawArray = append(rawArray, item...)
+		index++
+		return true
+	})
+	if rewriteErr != nil {
+		return body, rewriteErr
 	}
-	rawArray = append(rawArray, ']')
-	next, err := sjson.SetRawBytes(body, "input", rawArray)
+	if index == at && prefix != "" {
+		if index > 0 {
+			prefix = "," + prefix
+		}
+		edits = append(edits, inputEdit{lastEnd, lastEnd, prefix})
+		size += len(prefix)
+	}
+
+	inputEnd := input.Index + len(input.Raw)
+	splice := input.Index > 0 && inputEnd <= len(body) && !hasDuplicateJSONObjectKeys(parseRawJSONView(body))
+	if splice {
+		size += len(body) - len(input.Raw)
+	}
+	result := make([]byte, 0, size)
+	if splice {
+		result = append(result, body[:input.Index]...)
+	}
+	offset := 0
+	for _, edit := range edits {
+		result = append(result, input.Raw[offset:edit.start]...)
+		result = append(result, edit.text...)
+		offset = edit.end
+	}
+	result = append(result, input.Raw[offset:]...)
+	if splice {
+		return append(result, body[inputEnd:]...), nil
+	}
+	next, err := sjson.SetRawBytes(body, "input", result)
 	if err != nil {
 		return body, fmt.Errorf("set codex input: %w", err)
 	}
@@ -149,10 +210,8 @@ func rewriteCodexInstructionsRawWithBasePrompt(body []byte, resolveBase func(mod
 	inLeadingPrefix := true
 	inputHasBase := false
 	hasSystem := false
-	itemCount := 0
 	if inputIsArray {
 		input.ForEach(func(_, item gjson.Result) bool {
-			itemCount++
 			if !item.IsObject() {
 				inLeadingAdditionalTools = false
 				inLeadingPrefix = false
@@ -196,35 +255,30 @@ func rewriteCodexInstructionsRawWithBasePrompt(body []byte, resolveBase func(mod
 		return body, nil
 	}
 
-	var items []string
 	if hasSystem || len(prefix) > 0 {
-		switch {
-		case inputIsArray:
-			items = make([]string, 0, itemCount)
-			idx := 0
-			var rewriteErr error
-			input.ForEach(func(_, item gjson.Result) bool {
-				if item.IsObject() && item.Get("role").String() == "system" {
-					rewritten, err := rewriteCodexSystemItemRaw(item, idx)
-					if err != nil {
-						rewriteErr = err
-						return false
-					}
-					items = append(items, rewritten)
-				} else {
-					items = append(items, item.Raw)
-				}
-				idx++
-				return true
-			})
-			if rewriteErr != nil {
-				return body, rewriteErr
+		var rawPrefix []string
+		for _, message := range prefix {
+			raw, err := marshalOpenAIUpstreamJSON(message)
+			if err != nil {
+				return body, fmt.Errorf("marshal codex developer input: %w", err)
 			}
-		case input.Type == gjson.String && strings.TrimSpace(input.String()) != "":
-			items = []string{`{"type":"message","role":"user","content":` + input.Raw + `}`}
+			rawPrefix = append(rawPrefix, string(raw))
 		}
+		var next []byte
+		var err error
+		if inputIsArray {
+			next, err = rewriteCodexRawInputArray(body, input, at, strings.Join(rawPrefix, ","))
+		} else {
+			if message := codexRawUserMessage(input); message != "" {
+				rawPrefix = append(rawPrefix, message)
+			}
+			next, err = sjson.SetRawBytes(body, "input", []byte("["+strings.Join(rawPrefix, ",")+"]"))
+		}
+		if err != nil {
+			return body, fmt.Errorf("rewrite codex input: %w", err)
+		}
+		body = next
 	}
-
 	if deleteInstructions {
 		next, err := sjson.DeleteBytes(body, "instructions")
 		if err != nil {
@@ -232,22 +286,5 @@ func rewriteCodexInstructionsRawWithBasePrompt(body []byte, resolveBase func(mod
 		}
 		body = next
 	}
-	if !hasSystem && len(prefix) == 0 {
-		return body, nil
-	}
-
-	merged := items
-	if len(prefix) > 0 {
-		merged = make([]string, 0, len(items)+len(prefix))
-		merged = append(merged, items[:at]...)
-		for _, message := range prefix {
-			raw, err := marshalOpenAIUpstreamJSON(message)
-			if err != nil {
-				return body, fmt.Errorf("marshal codex developer input: %w", err)
-			}
-			merged = append(merged, string(raw))
-		}
-		merged = append(merged, items[at:]...)
-	}
-	return applyCodexRawInputItems(body, merged)
+	return body, nil
 }

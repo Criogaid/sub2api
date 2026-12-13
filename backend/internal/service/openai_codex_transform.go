@@ -1343,6 +1343,7 @@ func extractSystemMessagesFromInput(reqBody map[string]any, omitPromoted bool) b
 			systemTexts = append(systemTexts, text)
 		}
 		m["role"] = "developer"
+		normalizeCodexSystemTextParts(m["content"])
 		filteredInput = append(filteredInput, item)
 		modified = true
 	}

@@ -1692,7 +1692,7 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, "developer", msg["role"])
 		require.Equal(t, []any{
-			map[string]any{"type": "text", "text": "Be helpful."},
+			map[string]any{"type": "input_text", "text": "Be helpful."},
 		}, msg["content"])
 		require.Equal(t, "Be helpful.", reqBody["instructions"])
 	})

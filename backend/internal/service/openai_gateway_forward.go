@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // Forward forwards request to OpenAI API
@@ -169,6 +170,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				"type": "invalid_request_error", "message": err.Error(), "param": "input",
 			}})
 			return nil, err
+		}
+	}
+
+	if compactPath && account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
+		instructions := parseRawJSONView(body).Get("instructions")
+		if instructions.Exists() && instructions.Type != gjson.String && codexInputHasOfficialBasePrompt(body) {
+			body, err = sjson.DeleteBytes(body, "instructions")
+			if err != nil {
+				return nil, fmt.Errorf("delete invalid compact Codex instructions: %w", err)
+			}
 		}
 	}
 
@@ -501,6 +512,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		decoded, decodeErr := ensureReqBody()
 		if decodeErr != nil {
 			return nil, decodeErr
+		}
+		// 图片桥接会创建 input，先按 Codex 兼容规则迁移旧客户端的 prompt。
+		if _, hasPrompt := decoded["prompt"]; codexImageGenerationBridgeEnabled && account.UsesOpenAICodexProtocol() && hasPrompt {
+			normalizeOpenAIOAuthResponsesCompatibilityFields(decoded)
+			markDecodedModified()
 		}
 		if codexImageGenerationBridgeEnabled && ensureOpenAIResponsesImageGenerationTool(decoded) {
 			markDecodedModified()

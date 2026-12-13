@@ -1,9 +1,14 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -154,10 +159,11 @@ func TestRewriteCodexSystemMessagesToDeveloperRaw(t *testing.T) {
 	const (
 		user         = `{"content": "Hi", "type":"message","role":"user"}`
 		assistant    = `{"role":"assistant", "content":[{"text":"Hi","type":"output_text"}],"type":"message"}`
-		arrayContent = `[{"text": "Keep this formatting", "type":"input_text"}]`
+		arrayContent = `[{"text": "Keep \u0074his formatting", "type":"text", "other": 1}, {"type":"input_image", "image_url":"https:\/\/example.com/a.png"}, {"type":"input_text", "text":"keep"}, {"type":"text","text":null}]`
+		wantContent  = `[{"text": "Keep \u0074his formatting", "type":"input_text", "other": 1}, {"type":"input_image", "image_url":"https:\/\/example.com/a.png"}, {"type":"input_text", "text":"keep"}, {"type":"text","text":null}]`
 		body         = `{"input":[` + user + `,` +
 			`{"type":"message","role":"system","content":"First rule"},` +
-			`{"type":"message","content":` + arrayContent + `,"role":"system"},` + assistant + `,` +
+			` {"type":"message","content":` + arrayContent + `,"role":"system"} , ` + assistant + `,` +
 			`{"content":"\uD800\u0041","role":"system"}]}`
 	)
 	var reqBody map[string]any
@@ -173,8 +179,49 @@ func TestRewriteCodexSystemMessagesToDeveloperRaw(t *testing.T) {
 	items := gjson.GetBytes(rawBody, "input").Array()
 	require.Len(t, items, 5)
 	require.Equal(t, user, items[0].Raw)
-	require.Equal(t, arrayContent, items[2].Get("content").Raw)
+	require.Equal(t, wantContent, items[2].Get("content").Raw)
+	require.Contains(t, string(rawBody), `,"role":"developer"} , `+assistant)
 	require.Equal(t, assistant, items[3].Raw)
+}
+
+func TestOpenAIGatewayService_Forward_CodexSystemLegacyTextBlocks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		content     = `[{"type": "text", "text":"keep \u0074his"}, {"type":"input_text", "text":"already valid"}]`
+		wantContent = `[{"type": "input_text", "text":"keep \u0074his"}, {"type":"input_text", "text":"already valid"}]`
+		user        = `{"role": "user", "content":"hello"}`
+		body        = `{"model":"gpt-5.4","input":[{"role":"system","content":` + content + `} , ` + user + `]}`
+	)
+	for _, tc := range []struct {
+		name        string
+		passthrough bool
+	}{{"transformed", false}, {"passthrough", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"resp_test","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)),
+			}}
+			svc := newOpenAIImageGenerationControlTestService(upstream)
+			c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+			account := &Account{
+				ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+				Credentials: map[string]any{"access_token": "oauth-token"},
+				Extra:       map[string]any{"openai_passthrough": tc.passthrough},
+			}
+
+			_, err := svc.Forward(context.Background(), c, account, []byte(body))
+			require.NoError(t, err)
+			input := gjson.GetBytes(upstream.lastBody, "input")
+			require.Equal(t, "developer", input.Get("1.role").String())
+			require.JSONEq(t, wantContent, input.Get("1.content").Raw)
+			require.JSONEq(t, user, input.Get("2").Raw)
+			if tc.passthrough {
+				require.Equal(t, wantContent, input.Get("1.content").Raw)
+				require.Contains(t, input.Raw, ` , `+user)
+			}
+		})
+	}
 }
 
 func TestRewriteCodexSystemMessagesToDeveloperRaw_LeavesObjectInputUnchanged(t *testing.T) {
