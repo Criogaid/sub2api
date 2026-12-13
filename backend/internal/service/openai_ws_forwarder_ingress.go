@@ -1578,6 +1578,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	currentTurnReplayInput := []json.RawMessage(nil)
 	currentTurnReplayInputExists := false
 	skipBeforeTurn := false
+	rewriteDroppedPrevResponsePayload := func(payload []byte) ([]byte, error) {
+		if !shouldRewriteCodexInstructionsRaw(account, payload) {
+			return payload, nil
+		}
+		return rewriteCodexInstructionsRaw(account, payload)
+	}
 	hasCurrentOrReplayFunctionCallOutput := func(payload []byte) bool {
 		if openAIWSRawPayloadHasToolCallOutput(payload) {
 			return true
@@ -1641,6 +1647,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			currentTurnReplayInput,
 			currentTurnReplayInputExists,
 		)
+		if setInputErr == nil {
+			updatedWithInput, setInputErr = rewriteDroppedPrevResponsePayload(updatedWithInput)
+		}
 		if setInputErr != nil {
 			logOpenAIWSModeInfo(
 				"ingress_ws_prev_response_recovery_skip account_id=%d turn=%d conn_id=%s reason=set_full_input_error cause=%s",
@@ -1891,6 +1900,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						currentTurnReplayInput,
 						currentTurnReplayInputExists,
 					)
+					if setInputErr == nil {
+						updatedWithInput, setInputErr = rewriteDroppedPrevResponsePayload(updatedWithInput)
+					}
 					if setInputErr != nil {
 						logOpenAIWSModeInfo(
 							"ingress_ws_prev_response_strict_eval account_id=%d turn=%d conn_id=%s action=keep_previous_response_id reason=%s drop_reason=set_full_input_error previous_response_id=%s expected_previous_response_id=%s cause=%s has_function_call_output=%v",
@@ -1942,6 +1954,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if !safe || !currentTurnReplayInputComplete {
 				return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "web search activation requires complete input history; please reconnect with full input", nil)
+			}
+			if rewritten, rewriteErr := rewriteDroppedPrevResponsePayload(fullPayload); rewriteErr != nil {
+				return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
+			} else {
+				fullPayload = rewritten
 			}
 			logOpenAIWSModeInfo("ingress_ws_web_search_activation account_id=%d turn=%d action=reconnect", account.ID, turn)
 			resetSessionLease(true)
@@ -2001,6 +2018,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 								currentTurnReplayInput,
 								currentTurnReplayInputExists,
 							)
+							if setInputErr == nil {
+								updatedWithInput, setInputErr = rewriteDroppedPrevResponsePayload(updatedWithInput)
+							}
 							if setInputErr != nil {
 								logOpenAIWSModeInfo(
 									"ingress_ws_preflight_ping_recovery_skip account_id=%d turn=%d conn_id=%s reason=set_full_input_error previous_response_id=%s cause=%s",
