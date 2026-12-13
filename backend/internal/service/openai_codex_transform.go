@@ -1636,6 +1636,9 @@ func codexAdditionalToolsIDMappings(input []any) map[string]string {
 // The passthrough/WebSocket compatibility path must not decode and re-encode
 // whole requests. Patch only declaration IDs and references to those declarations.
 func normalizeCodexAdditionalToolsIDsBody(body []byte) ([]byte, bool, error) {
+	if !strings.Contains(openAIWSPayloadStringView(body), `"additional_tools"`) && !JSONMayEscapePlainASCII(body) {
+		return body, false, nil
+	}
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
 		return body, false, nil
