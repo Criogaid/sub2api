@@ -206,15 +206,13 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				}
 			}
 			stageCodexFingerprintIDs(c, fpIDs)
-			if shouldRewriteCodexInstructionsRaw(account, body) {
-				// 与非透传路径一致：system 消息改为 developer，基础提示词与客户端 instructions 落入 input 前缀。
-				// 官方 Codex 客户端请求已自带基础提示词且不带 instructions 与 system 消息，不进入此分支。
-				rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, body)
-				if rewriteErr != nil {
-					return nil, rewriteErr
-				}
-				body = rewritten
+			// Align passthrough wire shape with non-passthrough outbound: rewrite
+			// system items to developer and move instructions/base prompt into input.
+			rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, body)
+			if rewriteErr != nil {
+				return nil, rewriteErr
 			}
+			body = rewritten
 		}
 	}
 	if account != nil && account.IsOpenAI() {

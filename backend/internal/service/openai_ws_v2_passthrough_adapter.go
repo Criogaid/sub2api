@@ -786,13 +786,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if accountScoped {
 		firstClientMessage = accountScopedFirst
 	}
-	if shouldRewriteCodexInstructionsRaw(account, firstClientMessage) {
-		rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, firstClientMessage)
-		if rewriteErr != nil {
-			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
-		}
-		firstClientMessage = rewritten
+	rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, firstClientMessage)
+	if rewriteErr != nil {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
 	}
+	firstClientMessage = rewritten
 	usageMeta := newOpenAIWSPassthroughUsageMeta(initialRequestModel, firstClientMessage)
 	updatedFirst, blocked, policyErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, capturedSessionModel, firstClientMessage)
 	if policyErr != nil {
@@ -1137,7 +1135,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					payload = next
 				}
 			}
-			if isResponseCreate && shouldRewriteCodexInstructionsRaw(account, payload) {
+			if isResponseCreate {
 				rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, payload)
 				if rewriteErr != nil {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)

@@ -434,14 +434,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			normalized = next
 		}
 		SetOpsUpstreamModel(c, upstreamModel)
-		// 在模型映射之后执行，按最终上游模型补齐官方基础提示词。
-		if shouldRewriteCodexInstructionsRaw(account, normalized) {
-			rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, normalized)
-			if rewriteErr != nil {
-				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
-			}
-			normalized = rewritten
+		// Run after model mapping so the official base prompt matches the final upstream model.
+		rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, normalized)
+		if rewriteErr != nil {
+			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
 		}
+		normalized = rewritten
 		if isCodexCLI && codexImageGenerationExplicitToolPolicy == codexImageGenerationExplicitToolPolicyStrip {
 			if stripped, changed, stripErr := stripOpenAIImageGenerationToolsFromRawPayload(normalized); stripErr != nil {
 				return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", stripErr)
@@ -673,13 +671,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					} else if compatChanged {
 						boundaryPayload = compatBody
 					}
-					if shouldRewriteCodexInstructionsRaw(account, boundaryPayload) {
-						rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, boundaryPayload)
-						if rewriteErr != nil {
-							return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
-						}
-						boundaryPayload = rewritten
+					rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, boundaryPayload)
+					if rewriteErr != nil {
+						return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
 					}
+					boundaryPayload = rewritten
 				}
 				currentBridgePayload.payloadRaw = boundaryPayload
 				currentBridgePayload.payloadBytes = len(boundaryPayload)
@@ -1579,9 +1575,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	currentTurnReplayInputExists := false
 	skipBeforeTurn := false
 	rewriteDroppedPrevResponsePayload := func(payload []byte) ([]byte, error) {
-		if !shouldRewriteCodexInstructionsRaw(account, payload) {
-			return payload, nil
-		}
 		return rewriteCodexInstructionsRaw(account, payload)
 	}
 	hasCurrentOrReplayFunctionCallOutput := func(payload []byte) bool {
@@ -1725,13 +1718,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				} else if compatChanged {
 					boundaryPayload = compatBody
 				}
-				if shouldRewriteCodexInstructionsRaw(account, boundaryPayload) {
-					rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, boundaryPayload)
-					if rewriteErr != nil {
-						return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
-					}
-					boundaryPayload = rewritten
+				rewritten, rewriteErr := rewriteCodexInstructionsRaw(account, boundaryPayload)
+				if rewriteErr != nil {
+					return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
 				}
+				boundaryPayload = rewritten
 			}
 			currentPayload = boundaryPayload
 			currentPayloadBytes = len(boundaryPayload)
