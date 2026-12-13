@@ -433,6 +433,7 @@ func TestOpenAIWSHTTPBridgeDelegatedSessionCompactionDoesNotReplayOldWindowHisto
 	// Turn 2 stitched Turn 1 history + call_1 + tool-ok.
 	require.Contains(t, string(upstream.bodies[1]), "first-window-msg")
 	require.Contains(t, string(upstream.bodies[1]), "call_1")
+	require.Equal(t, 1, strings.Count(string(upstream.bodies[1]), "first-ok"))
 
 	// Turn 3 (compacted window-1) must NOT replay old window-0 history ("first-window-msg" or "call_1"),
 	// and must preserve frame-level window-1 instead of overwriting it with handshake window-0.
@@ -446,6 +447,8 @@ func TestOpenAIWSHTTPBridgeDelegatedSessionCompactionDoesNotReplayOldWindowHisto
 	require.NotContains(t, string(upstream.bodies[3]), "first-window-msg")
 	require.NotContains(t, string(upstream.bodies[3]), "call_1")
 	require.Contains(t, string(upstream.bodies[3]), "compacted-summary")
+	require.NotContains(t, string(upstream.bodies[3]), "first-ok")
+	require.Equal(t, 1, strings.Count(string(upstream.bodies[3]), "third-ok"))
 	require.Contains(t, string(upstream.bodies[3]), "after-compaction")
 	require.Equal(t, scopedWindow1, gjson.Get(gjson.GetBytes(upstream.bodies[3], "client_metadata.x-codex-turn-metadata").String(), "window_id").String())
 }

@@ -908,8 +908,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				// bridgeCurrentItems），保存历史必须经 combine 新建头，禁止就地 append。
 				bridgeReplayInput = turnReplayInput
 				bridgeReplayInputExists = turnReplayInputExists
-				if result.wsReplayInputExists {
-					bridgeReplayInput = combineOpenAIWSReplayItems(bridgeReplayInput, result.wsReplayInput)
+				// Codex 桥接会移除父响应 ID，同账号续接也必须带上助手消息。
+				replayOutput := result.wsReplayInput
+				if usesCodex {
+					replayOutput = result.wsAccountFailoverReplayInput
+				}
+				if len(replayOutput) > 0 {
+					bridgeReplayInput = combineOpenAIWSReplayItems(bridgeReplayInput, replayOutput)
 					bridgeReplayInputExists = true
 				}
 				bridgeAccountFailoverInput = turnAccountFailoverInput
