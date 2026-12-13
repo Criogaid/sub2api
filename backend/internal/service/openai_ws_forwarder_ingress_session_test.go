@@ -1,9 +1,7 @@
 package service
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -4986,7 +4984,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_CodexRawInstruct
 	})
 
 	t.Run("tools across continuation", func(t *testing.T) {
-		const tools = `[{"type":"function", "name":"lookup","parameters":{"type":"object","properties":{"b":{"type":"integer"},"a":{"type":"string"}}}}]`
+		const tools = `[{"type":"function", "name":"lookup","description":"<x>&\u0061","parameters":{"type":"object","properties":{"b":{"type":"integer"},"a":{"type":"string"}}}}]`
 		frames := exchange(t, "[]",
 			create+`"instructions":"Follow project rules.","input":[{"type":"message","role":"system","content":"Use project terms."},{"type":"message","role":"user","content":"Hi"}],"tools":`+tools+`}`,
 			create+`"previous_response_id":"resp_first","instructions":"Follow project rules.","input":[{"type":"message","role":"user","content":"Continue"}],"tools":`+tools+`}`,
@@ -4998,10 +4996,8 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_CodexRawInstruct
 		require.Equal(t, "resp_first", gjson.GetBytes(frames[1], "previous_response_id").String())
 		firstTools := gjson.GetBytes(frames[0], "tools").Raw
 		secondTools := gjson.GetBytes(frames[1], "tools").Raw
-		require.Equal(t, firstTools, secondTools)
-		var compactTools bytes.Buffer
-		require.NoError(t, json.Compact(&compactTools, []byte(tools)))
-		require.Equal(t, compactTools.String(), firstTools)
+		require.Equal(t, tools, firstTools)
+		require.Equal(t, tools, secondTools)
 	})
 
 	t.Run("string input", func(t *testing.T) {
