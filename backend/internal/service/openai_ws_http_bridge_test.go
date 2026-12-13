@@ -2433,3 +2433,166 @@ func TestProxyOpenAIWSHTTPBridgeTurn_StagesCodexFingerprint(t *testing.T) {
 	off := newTestOAuthAccount(7102, map[string]any{"codex_fingerprint_mode": "off"})
 	require.Empty(t, run(off).Header.Get("session_id"), "accounts without convergence get no session_id")
 }
+
+func TestPrepareOpenAIWSHTTPBridgeBody_CodexOAuthMigratesInstructions(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	payload := []byte(`{"type":"response.create","model":"` + model + `","previous_response_id":"resp_prev","instructions":"bridge rules","input":[{"type":"message","role":"user","content":"hello"}]}`)
+
+	oauth := newTestOAuthAccount(7201, nil)
+	out, err := prepareOpenAIWSHTTPBridgeBody(oauth, payload)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(out, "previous_response_id").Exists())
+	require.False(t, gjson.GetBytes(out, "instructions").Exists())
+	requireCodexDeveloperInstructions(t, out, 0, defaultCodexSynthInstructions(model))
+	requireCodexDeveloperInstructions(t, out, 1, "bridge rules")
+	require.Equal(t, "hello", gjson.GetBytes(out, "input.2.content").String())
+
+	apiKey := &Account{ID: 7202, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	outKey, err := prepareOpenAIWSHTTPBridgeBody(apiKey, payload)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(outKey, "previous_response_id").Exists())
+	require.Equal(t, "bridge rules", gjson.GetBytes(outKey, "instructions").String())
+}
+
+func TestProxyResponsesWebSocketFromClient_HTTPBridgeFailoverDoesNotDuplicateInstructions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "gpt-6.3-astra"
+
+	cfg := &config.Config{}
+	cfg.Security.URLAllowlist.Enabled = false
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	cfg.Gateway.OpenAIWS.Enabled = true
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_b1\",\"model\":\"" + model + "\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first-ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+			)),
+		},
+		{
+			StatusCode: http.StatusTooManyRequests,
+			Header:     http.Header{"Retry-After": []string{"60"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"type":"usage_limit_reached","message":"rate limited"}}`)),
+		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body: io.NopCloser(strings.NewReader(
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_b2\",\"model\":\"" + model + "\",\"output\":[{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second-ok\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+			)),
+		},
+	}}
+	svc := &OpenAIGatewayService{
+		cfg:              cfg,
+		httpUpstream:     upstream,
+		cache:            &stubGatewayCache{},
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+		toolCorrector:    NewCodexToolCorrector(),
+	}
+	account := &Account{
+		ID: 7301, Name: "limited", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Status: StatusActive, Schedulable: true, Concurrency: 1,
+		Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeHTTPBridge},
+		Credentials: map[string]any{"chatgpt_account_id": "account-a", "chatgpt_user_id": "user-a"},
+	}
+	nextAccount := *account
+	nextAccount.ID = 7302
+	nextAccount.Name = "replacement"
+	nextAccount.Credentials = map[string]any{"chatgpt_account_id": "account-b", "chatgpt_user_id": "user-b"}
+
+	serverErrCh := make(chan error, 1)
+	failoverCh := make(chan []byte, 1)
+	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			serverErrCh <- err
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		ginCtx.Request = r.Clone(r.Context())
+		readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		_, firstMessage, readErr := conn.Read(readCtx)
+		cancel()
+		if readErr != nil {
+			serverErrCh <- readErr
+			return
+		}
+		proxyErr := svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "access-token-a", firstMessage, nil)
+		var failoverErr *UpstreamFailoverError
+		if !errors.As(proxyErr, &failoverErr) {
+			serverErrCh <- proxyErr
+			return
+		}
+		retryPayload, retryCurrentTurn := OpenAIWSCurrentTurnRetryPayload(proxyErr)
+		if !retryCurrentTurn || len(retryPayload) == 0 {
+			serverErrCh <- errors.New("missing current-turn retry payload")
+			return
+		}
+		failoverCh <- append([]byte(nil), retryPayload...)
+		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(
+			r.Context(), ginCtx, conn, &nextAccount, "access-token-b", retryPayload, nil,
+		)
+	}))
+	defer wsServer.Close()
+
+	dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	clientConn, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+	cancel()
+	require.NoError(t, err)
+	defer func() { _ = clientConn.CloseNow() }()
+
+	writeMsg := func(msg string) {
+		writeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		require.NoError(t, clientConn.Write(writeCtx, coderws.MessageText, []byte(msg)))
+	}
+	readMsg := func() []byte {
+		readCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, ev, readErr := clientConn.Read(readCtx)
+		require.NoError(t, readErr)
+		return ev
+	}
+
+	writeMsg(`{"type":"response.create","model":"` + model + `","input":[{"role":"user","content":"first"}]}`)
+	require.Equal(t, "response.completed", gjson.GetBytes(readMsg(), "type").String())
+
+	// Turn 2 is an independent request (no previous_response_id) with explicit instructions.
+	writeMsg(`{"type":"response.create","model":"` + model + `","instructions":"turn 2 rules","input":[{"role":"user","content":"second"}]}`)
+	retried := readMsg()
+	require.Equal(t, "response.completed", gjson.GetBytes(retried, "type").String())
+	require.Equal(t, "resp_b2", gjson.GetBytes(retried, "response.id").String())
+	_ = clientConn.Close(coderws.StatusNormalClosure, "done")
+
+	select {
+	case retryPayload := <-failoverCh:
+		require.False(t, gjson.GetBytes(retryPayload, "instructions").Exists())
+		require.Equal(t, 1, strings.Count(string(retryPayload), "turn 2 rules"))
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for failover payload")
+	}
+	select {
+	case serverErr := <-serverErrCh:
+		require.NoError(t, serverErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for bridge server shutdown")
+	}
+
+	require.Len(t, upstream.bodies, 3)
+	finalBody := upstream.bodies[2]
+	require.False(t, gjson.GetBytes(finalBody, "instructions").Exists())
+	require.Equal(t, 1, strings.Count(string(finalBody), "turn 2 rules"))
+	requireCodexDeveloperInstructions(t, finalBody, 0, defaultCodexSynthInstructions(model))
+	requireCodexDeveloperInstructions(t, finalBody, 1, "turn 2 rules")
+	require.Equal(t, "second", gjson.GetBytes(finalBody, "input.2.content").String())
+}
