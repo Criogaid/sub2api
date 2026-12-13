@@ -802,7 +802,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				return nil, decodeErr
 			}
 			var marshalErr error
-			body, marshalErr = marshalOpenAIUpstreamJSON(decoded)
+			if account.UsesOpenAICodexProtocol() && !isCompactRequest {
+				body, marshalErr = marshalCodexCachePreservingRequest(body, decoded)
+			} else {
+				body, marshalErr = marshalOpenAIUpstreamJSON(decoded)
+			}
 			if marshalErr != nil {
 				return nil, fmt.Errorf("serialize request body: %w", marshalErr)
 			}
