@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"net/http"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -1818,15 +1819,34 @@ func normalizeGPT63ResponsesRequest(body []byte, model string) ([]byte, error) {
 }
 
 func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, error) {
-	if (!openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "") || gjson.GetBytes(body, "reasoning.effort").String() == "none" {
+	if !openai.IsGPT6SolOrLunaModelSpelling(model) && !openai.IsGPT61SolModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
+		return body, false, nil
+	}
+	var include, reasoning gjson.Result
+	var fields []string
+	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "reasoning":
+			if !reasoning.Exists() {
+				reasoning = value
+			}
+		case "include":
+			if !include.Exists() {
+				include = value
+			}
+		case "temperature", "top_p", "top_logprobs", "logprobs":
+			if !slices.Contains(fields, key.Str) {
+				fields = append(fields, key.Str)
+			}
+		}
+		return true
+	})
+	if reasoning.Get("effort").String() == "none" {
 		return body, false, nil
 	}
 	out := body
 	changed := false
-	for _, key := range []string{"temperature", "top_p", "top_logprobs", "logprobs"} {
-		if !gjson.GetBytes(out, key).Exists() {
-			continue
-		}
+	for _, key := range fields {
 		var err error
 		out, err = sjson.DeleteBytes(out, key)
 		if err != nil {
@@ -1834,7 +1854,7 @@ func normalizeGPT6ResponsesSampling(body []byte, model string) ([]byte, bool, er
 		}
 		changed = true
 	}
-	if include := gjson.GetBytes(out, "include"); include.IsArray() {
+	if include.IsArray() {
 		items := include.Array()
 		for i := len(items) - 1; i >= 0; i-- {
 			if items[i].String() != "message.output_text.logprobs" {
@@ -1991,14 +2011,9 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 		}
 		normalized = oauthBody
 		changed = changed || oauthChanged
-		for _, field := range openAIChatGPTInternalUnsupportedFields {
-			if !gjson.GetBytes(normalized, field).Exists() {
-				continue
-			}
-			next, deleteErr := sjson.DeleteBytes(normalized, field)
-			if deleteErr != nil {
-				return body, false, fmt.Errorf("normalize websocket body delete %s: %w", field, deleteErr)
-			}
+		if next, removed, err := removeOpenAIChatGPTUnsupportedFields(normalized); err != nil {
+			return body, false, err
+		} else if removed {
 			normalized = next
 			changed = true
 		}
@@ -2079,6 +2094,26 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 	return normalized, changed, nil
 }
 
+// 在一次遍历中跳过大 input 和 tools，仅记录待删除的顶层字段。
+func removeOpenAIChatGPTUnsupportedFields(body []byte) ([]byte, bool, error) {
+	var fields []string
+	parseRawJSONView(body).ForEach(func(key, _ gjson.Result) bool {
+		if slices.Contains(openAIChatGPTInternalUnsupportedFields, key.Str) && !slices.Contains(fields, key.Str) {
+			fields = append(fields, key.Str)
+		}
+		return true
+	})
+	out := body
+	for _, field := range fields {
+		var err error
+		out, err = sjson.DeleteBytes(out, field)
+		if err != nil {
+			return body, false, fmt.Errorf("remove unsupported ChatGPT field %s: %w", field, err)
+		}
+	}
+	return out, len(fields) > 0, nil
+}
+
 // normalizeOpenAIPassthroughOAuthBody 将透传 OAuth 请求体收敛为旧链路关键行为：
 // 1) 删除 ChatGPT internal API 不支持的顶层 Responses 参数
 // 2) store=false 3) 非 compact 保持 stream=true；compact 强制 stream=false
@@ -2098,14 +2133,9 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 		changed = true
 	}
 
-	for _, field := range openAIChatGPTInternalUnsupportedFields {
-		if value := gjson.GetBytes(normalized, field); !value.Exists() {
-			continue
-		}
-		next, err := sjson.DeleteBytes(normalized, field)
-		if err != nil {
-			return body, false, fmt.Errorf("normalize passthrough body delete %s: %w", field, err)
-		}
+	if next, removed, err := removeOpenAIChatGPTUnsupportedFields(normalized); err != nil {
+		return body, false, err
+	} else if removed {
 		normalized = next
 		changed = true
 	}
