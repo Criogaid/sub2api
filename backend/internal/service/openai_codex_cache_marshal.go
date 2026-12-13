@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
+	"hash/maphash"
 	"io"
 	"maps"
 	"slices"
@@ -89,7 +90,8 @@ func codexJSONEquals(dec *jsontext.Decoder, v any) bool {
 // codexRawItemIndex indexes the remaining items once when local alignment fails.
 // The keys normalize object order and string escapes and preserve number spelling.
 type codexRawItemIndex struct {
-	positions map[string][]int
+	positions map[uint64][]int
+	seed      maphash.Seed
 	buf       bytes.Buffer
 	enc       jsontext.Encoder
 }
@@ -102,27 +104,30 @@ func (idx *codexRawItemIndex) encodeKey(raw []byte) error {
 
 func (idx *codexRawItemIndex) find(dec *jsontext.Decoder, item any, encoded []byte, rawItems [][]byte, start int) int {
 	if idx.positions == nil {
-		idx.positions = make(map[string][]int, len(rawItems)-start)
+		idx.seed = maphash.MakeSeed()
+		idx.positions = make(map[uint64][]int, len(rawItems)-start)
 		for i := start; i < len(rawItems); i++ {
 			if err := idx.encodeKey(rawItems[i]); err != nil {
 				// A malformed value cannot be reused.
 				continue
 			}
-			key := idx.buf.String()
+			key := maphash.Bytes(idx.seed, idx.buf.Bytes())
 			idx.positions[key] = append(idx.positions[key], i)
 		}
 	}
 	if err := idx.encodeKey(encoded); err != nil {
 		return -1
 	}
-	positions := idx.positions[string(idx.buf.Bytes())]
+	positions := idx.positions[maphash.Bytes(idx.seed, idx.buf.Bytes())]
 	at, _ := slices.BinarySearch(positions, start)
-	// Verify the candidate itself before reuse, since marshaling can make
-	// distinct Go values look identical.
-	if at == len(positions) || !unchangedCodexJSONWithDecoder(dec, rawItems[positions[at]], item) {
-		return -1
+	// Hashes only locate candidates. Validate the original bytes even for
+	// colliding keys or distinct Go values with identical JSON encodings.
+	for _, pos := range positions[at:] {
+		if unchangedCodexJSONWithDecoder(dec, rawItems[pos], item) {
+			return pos
+		}
 	}
-	return positions[at]
+	return -1
 }
 
 // marshalCodexCachePreservingRequest serializes decoded while reusing the raw
