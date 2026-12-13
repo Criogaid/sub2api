@@ -2596,3 +2596,37 @@ func TestProxyResponsesWebSocketFromClient_HTTPBridgeFailoverDoesNotDuplicateIns
 	requireCodexDeveloperInstructions(t, finalBody, 1, "turn 2 rules")
 	require.Equal(t, "second", gjson.GetBytes(finalBody, "input.2.content").String())
 }
+
+func TestOpenAIWSHTTPBridgeRawField(t *testing.T) {
+	t.Run("present field returns valid copy", func(t *testing.T) {
+		body := []byte(`{"model":"gpt-5","tools":[{"type":"function","name":"exec_command"}],"input":[]}`)
+		raw, ok := openAIWSHTTPBridgeRawField(body, "tools")
+		require.True(t, ok)
+		require.Equal(t, `[{"type":"function","name":"exec_command"}]`, string(raw))
+		require.NotSame(t, &body[0], &raw[0])
+	})
+
+	t.Run("absent field returns false", func(t *testing.T) {
+		raw, ok := openAIWSHTTPBridgeRawField([]byte(`{"model":"gpt-5","input":[]}`), "tools")
+		require.False(t, ok)
+		require.Nil(t, raw)
+	})
+
+	t.Run("duplicate keys keep last value", func(t *testing.T) {
+		raw, ok := openAIWSHTTPBridgeRawField([]byte(`{"tools":[{"name":"old"}],"tools":[{"name":"new"}]}`), "tools")
+		require.True(t, ok)
+		require.Equal(t, `[{"name":"new"}]`, string(raw))
+	})
+
+	t.Run("invalid field json returns false", func(t *testing.T) {
+		raw, ok := openAIWSHTTPBridgeRawField([]byte(`{"tools":[invalid}`), "tools")
+		require.False(t, ok)
+		require.Nil(t, raw)
+	})
+
+	t.Run("non-object body returns false", func(t *testing.T) {
+		raw, ok := openAIWSHTTPBridgeRawField([]byte(`[{"type":"function"}]`), "tools")
+		require.False(t, ok)
+		require.Nil(t, raw)
+	})
+}

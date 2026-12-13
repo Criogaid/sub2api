@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -203,4 +204,28 @@ func TestWSIngress_OAuthStringInputConvertedBeforeUpstream(t *testing.T) {
 	require.Equal(t, "message", msg["type"])
 	require.Equal(t, "user", msg["role"])
 	require.Equal(t, "warmup", msg["content"])
+}
+
+func BenchmarkNormalizeOpenAIWSCodexStringInput_ArrayFastPath(b *testing.B) {
+	var inputBuf strings.Builder
+	inputBuf.WriteByte('[')
+	payloadText := strings.Repeat("history-item-content-", 80)
+	for i := 0; i < 200; i++ {
+		if i > 0 {
+			inputBuf.WriteByte(',')
+		}
+		fmt.Fprintf(&inputBuf, `{"type":"message","role":"user","content":"%s-%d"}`, payloadText, i)
+	}
+	inputBuf.WriteByte(']')
+	payload := []byte(fmt.Sprintf(`{"type":"response.create","model":"gpt-6.3-astra","input":%s}`, inputBuf.String()))
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, changed, err := normalizeOpenAIWSCodexStringInput(payload)
+		if err != nil || changed || len(out) != len(payload) {
+			b.Fatalf("unexpected result: err=%v changed=%v len=%d", err, changed, len(out))
+		}
+	}
 }

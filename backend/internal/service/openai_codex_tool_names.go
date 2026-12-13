@@ -147,8 +147,13 @@ func collectOpenAIResponsesToolNameFields(reqBody map[string]any) []codexToolNam
 	return fields
 }
 
+var codexReservedPythonToolNameBytes = []byte(codexReservedPythonToolName)
+
 func aliasOpenAIOAuthReservedToolNamesBody(body []byte) ([]byte, map[string]string, bool, error) {
-	if len(body) == 0 || !containsASCIIFold(body, []byte(codexReservedPythonToolName)) {
+	if len(body) == 0 || !containsASCIIFold(body, codexReservedPythonToolNameBytes) {
+		return body, nil, false, nil
+	}
+	if !rawBodyMayContainReservedPythonToolName(body) {
 		return body, nil, false, nil
 	}
 	var reqBody map[string]any
@@ -164,6 +169,133 @@ func aliasOpenAIOAuthReservedToolNamesBody(body []byte) ([]byte, map[string]stri
 		return body, nil, false, fmt.Errorf("encode OAuth reserved tool names: %w", err)
 	}
 	return normalized, reverse, true, nil
+}
+
+func rawJSONTrimmedFoldEquals(v gjson.Result, target string) bool {
+	if v.Type != gjson.String {
+		return false
+	}
+	raw := v.Raw
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' && strings.IndexByte(raw, '\\') < 0 {
+		return strings.EqualFold(strings.TrimSpace(raw[1:len(raw)-1]), target)
+	}
+	return strings.EqualFold(strings.TrimSpace(v.String()), target)
+}
+
+func rawObjectHasReservedPythonName(obj gjson.Result, checkNestedFunction bool) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	if rawJSONTrimmedFoldEquals(obj.Get("name"), codexReservedPythonToolName) {
+		return true
+	}
+	if checkNestedFunction {
+		if fn := obj.Get("function"); fn.IsObject() && rawJSONTrimmedFoldEquals(fn.Get("name"), codexReservedPythonToolName) {
+			return true
+		}
+	}
+	return false
+}
+
+func rawToolsHasReservedPythonName(rawTools gjson.Result) bool {
+	if !rawTools.IsArray() {
+		return false
+	}
+	matched := false
+	rawTools.ForEach(func(_, tool gjson.Result) bool {
+		if !tool.IsObject() {
+			return true
+		}
+		toolType := tool.Get("type")
+		if rawJSONTrimmedFoldEquals(toolType, "function") {
+			if rawObjectHasReservedPythonName(tool, true) {
+				matched = true
+				return false
+			}
+			return true
+		}
+		if rawJSONTrimmedFoldEquals(toolType, "namespace") && rawToolsHasReservedPythonName(tool.Get("tools")) {
+			matched = true
+			return false
+		}
+		return true
+	})
+	return matched
+}
+
+// rawBodyMayContainReservedPythonToolName checks whether body contains "python"
+// in any protocol node inspected by collectOpenAIResponsesToolNameFields without
+// decoding the full JSON body into a map. Non-object payloads return true so the
+// authoritative decoder handles errors uniformly.
+func rawBodyMayContainReservedPythonToolName(body []byte) bool {
+	root := parseRawJSONView(body)
+	if !root.IsObject() {
+		return true
+	}
+	matched := false
+	root.ForEach(func(k, v gjson.Result) bool {
+		switch k.String() {
+		case "tools":
+			if rawToolsHasReservedPythonName(v) {
+				matched = true
+				return false
+			}
+		case "functions":
+			if v.IsArray() {
+				v.ForEach(func(_, fn gjson.Result) bool {
+					if rawObjectHasReservedPythonName(fn, false) {
+						matched = true
+						return false
+					}
+					return true
+				})
+				if matched {
+					return false
+				}
+			}
+		case "session":
+			if v.IsObject() && rawToolsHasReservedPythonName(v.Get("tools")) {
+				matched = true
+				return false
+			}
+		case "tool_choice":
+			if v.IsObject() {
+				choiceType := v.Get("type")
+				if rawJSONTrimmedFoldEquals(choiceType, "allowed_tools") && rawToolsHasReservedPythonName(v.Get("tools")) {
+					matched = true
+					return false
+				}
+				if rawJSONTrimmedFoldEquals(choiceType, "function") && rawObjectHasReservedPythonName(v, true) {
+					matched = true
+					return false
+				}
+			}
+		case "input":
+			if v.IsArray() {
+				v.ForEach(func(_, item gjson.Result) bool {
+					if !item.IsObject() {
+						return true
+					}
+					itemType := item.Get("type")
+					if (rawJSONTrimmedFoldEquals(itemType, "additional_tools") || rawJSONTrimmedFoldEquals(itemType, "tool_search_output")) &&
+						rawToolsHasReservedPythonName(item.Get("tools")) {
+						matched = true
+						return false
+					}
+					if rawJSONTrimmedFoldEquals(itemType, "function_call") && rawObjectHasReservedPythonName(item, true) {
+						matched = true
+						return false
+					}
+					return true
+				})
+				if matched {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return matched
 }
 
 // containsASCIIFold reports whether haystack contains needle under ASCII case
@@ -271,34 +403,39 @@ func updateCodexToolNameReverseForWSFrame(c *gin.Context, frame []byte, reverse 
 	if c == nil {
 		return
 	}
-	eventType := strings.TrimSpace(gjson.GetBytes(frame, "type").String())
+	root := parseRawJSONView(frame)
+	eventType := strings.TrimSpace(root.Get("type").String())
 	switch eventType {
 	case "session.update":
-		if gjson.GetBytes(frame, "session.tools").Exists() {
+		if root.Get("session.tools").Exists() {
 			storeCodexToolNameReverse(c, codexToolNameSessionKey, reverse)
 		}
 	case "response.create", "":
 		active := reverse
-		if !openAIWSFrameHasExplicitToolDeclarations(frame) {
-			active = mergeCodexToolNameReverseMaps(
-				codexToolNameReverseForKey(c, codexToolNameSessionKey),
-				reverse,
-			)
+		if sessionReverse := codexToolNameReverseForKey(c, codexToolNameSessionKey); len(sessionReverse) > 0 && !openAIWSFrameHasExplicitToolDeclarations(root) {
+			active = mergeCodexToolNameReverseMaps(sessionReverse, reverse)
 		}
 		storeCodexToolNameReverse(c, codexToolNameReverseKey, active)
 	}
 }
 
-func openAIWSFrameHasExplicitToolDeclarations(frame []byte) bool {
-	if gjson.GetBytes(frame, "tools").Exists() {
+func openAIWSFrameHasExplicitToolDeclarations(root gjson.Result) bool {
+	if root.Get("tools").Exists() {
 		return true
 	}
-	for _, item := range gjson.GetBytes(frame, "input").Array() {
-		if strings.EqualFold(strings.TrimSpace(item.Get("type").String()), "additional_tools") && item.Get("tools").Exists() {
-			return true
-		}
+	input := root.Get("input")
+	if !input.IsArray() {
+		return false
 	}
-	return false
+	found := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		if rawJSONTrimmedFoldEquals(item.Get("type"), "additional_tools") && item.Get("tools").Exists() {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func mergeCodexToolNameReverseMaps(base, overlay map[string]string) map[string]string {

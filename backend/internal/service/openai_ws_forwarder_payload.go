@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -562,17 +564,58 @@ func normalizeOpenAIWSPayloadWithoutInputAndPreviousResponseID(payload []byte) (
 	if len(payload) == 0 {
 		return nil, errors.New("payload is empty")
 	}
-	var decoded map[string]any
-	if err := decodeOpenAIJSONUseNumber(payload, &decoded); err != nil {
+	dec := jsontext.NewDecoder(
+		bytes.NewReader(payload),
+		jsontext.AllowDuplicateNames(true),
+		jsontext.AllowInvalidUTF8(true),
+	)
+	tok, err := dec.ReadToken()
+	if err != nil {
 		return nil, err
 	}
-	delete(decoded, "input")
-	delete(decoded, "previous_response_id")
-	// Codex changes transport-only metadata for every response.create. These fields
-	// do not alter the context referenced by previous_response_id and are excluded
-	// from Codex's own websocket reuse comparison.
-	delete(decoded, "client_metadata")
-	delete(decoded, "stream_options")
+	if tok.Kind() == 'n' {
+		if _, eofErr := dec.ReadToken(); !errors.Is(eofErr, io.EOF) {
+			return nil, errors.New("unexpected trailing JSON content")
+		}
+		return []byte("null"), nil
+	}
+	if tok.Kind() != '{' {
+		return nil, fmt.Errorf("expected JSON object, got %v", tok.Kind())
+	}
+
+	decoded := make(map[string]any, 16)
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return nil, err
+		}
+		if keyTok.Kind() != '"' {
+			return nil, fmt.Errorf("expected JSON object key, got %v", keyTok.Kind())
+		}
+		switch key := keyTok.String(); key {
+		case "input", "previous_response_id", "client_metadata", "stream_options":
+			// Skip large input arrays and per-turn metadata without allocating or decoding them.
+			if err := dec.SkipValue(); err != nil {
+				return nil, err
+			}
+		default:
+			rawVal, err := dec.ReadValue()
+			if err != nil {
+				return nil, err
+			}
+			var val any
+			if err := decodeOpenAIJSONUseNumber(rawVal, &val); err != nil {
+				return nil, err
+			}
+			decoded[key] = val
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, err
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("unexpected trailing JSON content")
+	}
 	// Official Codex prewarms a connection with generate=false, then omits the
 	// field on the business request that continues from the prewarm response.
 	// Only normalize false so a meaningful generate=true change remains visible.

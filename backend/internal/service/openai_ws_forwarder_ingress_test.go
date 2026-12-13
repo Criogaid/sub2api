@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -616,6 +618,39 @@ func TestNormalizeOpenAIWSPayloadWithoutInputAndPreviousResponseID(t *testing.T)
 
 	_, err = normalizeOpenAIWSPayloadWithoutInputAndPreviousResponseID([]byte(`[]`))
 	require.Error(t, err)
+
+	_, err = normalizeOpenAIWSPayloadWithoutInputAndPreviousResponseID([]byte(`{"model":"gpt-5.1","input":[invalid]}`))
+	require.Error(t, err)
+
+	_, err = normalizeOpenAIWSPayloadWithoutInputAndPreviousResponseID([]byte(`{"model":"gpt-5.1"}{"extra":true}`))
+	require.Error(t, err)
+
+	dupNormalized, err := normalizeOpenAIWSPayloadWithoutInputAndPreviousResponseID(
+		[]byte(`{"model":"gpt-5.1","model":"gpt-5.6","generate":false,"generate":true,"input":[1],"input":[2]}`),
+	)
+	require.NoError(t, err)
+	require.Equal(t, `{"generate":true,"model":"gpt-5.6"}`, string(dupNormalized))
+
+	nullNormalized, err := normalizeOpenAIWSPayloadWithoutInputAndPreviousResponseID([]byte(`null`))
+	require.NoError(t, err)
+	require.Equal(t, `null`, string(nullNormalized))
+
+	// Parity check against full map decode+delete on nested objects and numbers.
+	parityPayload := []byte(`{"model":"gpt-6.3-astra","temperature":0.25,"max_output_tokens":4096,"input":[{"role":"user","content":"hi"}],"previous_response_id":"resp_0","client_metadata":{"a":"b"},"stream_options":{"include_usage":true},"generate":false,"tools":[{"type":"function","name":"exec_command"}]}`)
+	streamedOut, err := normalizeOpenAIWSPayloadWithoutInputAndPreviousResponseID(parityPayload)
+	require.NoError(t, err)
+	var fullDecoded map[string]any
+	require.NoError(t, decodeOpenAIJSONUseNumber(parityPayload, &fullDecoded))
+	delete(fullDecoded, "input")
+	delete(fullDecoded, "previous_response_id")
+	delete(fullDecoded, "client_metadata")
+	delete(fullDecoded, "stream_options")
+	if generate, ok := fullDecoded["generate"].(bool); ok && !generate {
+		delete(fullDecoded, "generate")
+	}
+	expectedOut, err := json.Marshal(fullDecoded)
+	require.NoError(t, err)
+	require.Equal(t, expectedOut, streamedOut)
 }
 
 func TestOpenAIWSExtractNormalizedInputSequence(t *testing.T) {
@@ -1142,4 +1177,31 @@ func TestOpenAIWSReplaySequenceSharesBodies(t *testing.T) {
 		require.GreaterOrEqual(t, start, 0)
 		require.Same(t, &payload[start], &items[1][0], "prefix 命中应转移当前 items 所有权并共享 payload 底层数组")
 	})
+}
+
+func BenchmarkNormalizeOpenAIWSPayloadWithoutInput_200Items(b *testing.B) {
+	var inputBuf strings.Builder
+	inputBuf.WriteByte('[')
+	payloadText := strings.Repeat("history-item-content-", 80)
+	for i := 0; i < 200; i++ {
+		if i > 0 {
+			inputBuf.WriteByte(',')
+		}
+		fmt.Fprintf(&inputBuf, `{"type":"message","role":"user","content":"%s-%d"}`, payloadText, i)
+	}
+	inputBuf.WriteByte(']')
+	payload := []byte(fmt.Sprintf(
+		`{"type":"response.create","model":"gpt-6.3-astra","previous_response_id":"resp_prev","generate":false,"stream_options":{"include_usage":true},"client_metadata":{"turn":"1"},"tools":[{"type":"function","name":"exec_command"}],"input":%s}`,
+		inputBuf.String(),
+	))
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := normalizeOpenAIWSPayloadWithoutInputAndPreviousResponseID(payload)
+		if err != nil || len(out) == 0 {
+			b.Fatalf("unexpected result: err=%v len=%d", err, len(out))
+		}
+	}
 }

@@ -61,12 +61,27 @@ func decodeOpenAIWSHTTPBridgeLoweredTools(raw json.RawMessage) []any {
 }
 
 func openAIWSHTTPBridgeRawField(body []byte, name string) (json.RawMessage, bool) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
+	root := parseRawJSONView(body)
+	if !root.IsObject() {
 		return nil, false
 	}
-	raw, present := fields[name]
-	return append(json.RawMessage(nil), raw...), present
+	var matched gjson.Result
+	found := false
+	root.ForEach(func(k, v gjson.Result) bool {
+		if k.String() == name {
+			matched = v
+			found = true
+		}
+		return true
+	})
+	if !found {
+		return nil, false
+	}
+	raw := openAIWSRawMessageFromResult(body, matched)
+	if !json.Valid(raw) {
+		return nil, false
+	}
+	return append(json.RawMessage(nil), raw...), true
 }
 
 func openAIWSHTTPBridgeToolUpstreamName(account *Account) string {
@@ -506,9 +521,14 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		stageCodexFingerprintIDs(c, fpIDs)
 	}
-	grokIntentSourceBody := append([]byte(nil), body...)
-	_, grokExplicitToolsField := openAIWSHTTPBridgeRawField(grokIntentSourceBody, "tools")
-	grokExplicitToolIntent := account.Platform == PlatformGrok && hasGrokResponsesToolIntent(grokIntentSourceBody)
+	var grokIntentSourceBody []byte
+	var grokExplicitToolsField bool
+	var grokExplicitToolIntent bool
+	if account.Platform == PlatformGrok {
+		grokIntentSourceBody = append([]byte(nil), body...)
+		_, grokExplicitToolsField = openAIWSHTTPBridgeRawField(grokIntentSourceBody, "tools")
+		grokExplicitToolIntent = hasGrokResponsesToolIntent(grokIntentSourceBody)
+	}
 	var clientToolMapping apicompat.ResponsesClientToolMapping
 	functionToolUpstream := (account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey) || account.Platform == PlatformGrok
 	if functionToolUpstream {

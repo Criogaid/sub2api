@@ -16,7 +16,7 @@ import (
 // 成功、走 WS 失败（客户端随之把整个 provider 降级回 HTTP）。转换规则与 HTTP 路径
 // 保持逐字一致：非空字符串 -> 单条 user message（content 为原字符串），空白 -> []。
 func normalizeOpenAIWSCodexStringInput(payload []byte) ([]byte, bool, error) {
-	input := gjson.GetBytes(payload, "input")
+	input := parseRawJSONView(payload).Get("input")
 	if !input.Exists() || input.Type != gjson.String {
 		return payload, false, nil
 	}
