@@ -1734,16 +1734,19 @@ func normalizeOpenAIOAuthResponsesCompatibilityFields(reqBody map[string]any) bo
 		if !ok {
 			continue
 		}
-		if _, exists := item["internal_chat_message_metadata_passthrough"]; exists {
-			delete(item, "internal_chat_message_metadata_passthrough")
+		if _, exists := item[openAIInternalMessageMetadata]; exists {
+			delete(item, openAIInternalMessageMetadata)
 			changed = true
 		}
 	}
 	return changed
 }
 
+const openAIInternalMessageMetadata = "internal_chat_message_metadata_passthrough"
+
 func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, error) {
-	if len(body) == 0 {
+	if !bytes.Contains(body, []byte(`"prompt"`)) && !bytes.Contains(body, []byte(`"commands"`)) &&
+		!bytes.Contains(body, []byte(`"`+openAIInternalMessageMetadata+`"`)) && !JSONMayEscapePlainASCII(body) {
 		return body, false, nil
 	}
 	normalized := body
@@ -1778,7 +1781,7 @@ func normalizeOpenAIOAuthResponsesCompatibilityBody(body []byte) ([]byte, bool, 
 	if !input.IsArray() {
 		return normalized, changed, nil
 	}
-	const field = "internal_chat_message_metadata_passthrough"
+	const field = openAIInternalMessageMetadata
 	hasMetadata := false
 	input.ForEach(func(_, item gjson.Result) bool {
 		hasMetadata = item.IsObject() && item.Get(field).Exists()
