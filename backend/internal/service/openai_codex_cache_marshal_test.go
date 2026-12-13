@@ -1,7 +1,9 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"fmt"
 	"strings"
 	"testing"
@@ -9,6 +11,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
+
+func unchangedCodexJSON(raw []byte, transformed any) bool {
+	dec := jsontext.NewDecoder(bytes.NewBuffer(nil))
+	return unchangedCodexJSONWithDecoder(dec, raw, transformed)
+}
 
 func TestCodexCachePreservingRequest_ThreeTurnsNonPassthrough(t *testing.T) {
 	const tools = `[{"type":"function", "name":"lookup","description":"<a&b>","parameters":{"type":"object","properties":{}}}]`
@@ -95,6 +102,53 @@ func TestCodexCachePreservingRequest_MultiInsertModifyAndDelete(t *testing.T) {
 		require.Equal(t, rawUserBefore, got[0].Raw)
 		require.Equal(t, rawUserAfter, got[1].Raw)
 	})
+}
+
+func TestCodexCachePreservingRequest_ForwardLongOrphanDeletion(t *testing.T) {
+	const before = `{"type":"message", "role":"user","content":"before"}`
+	const after = `{"\u0072ole":"assistant", "type":"message","content":"after"}`
+	const last = `{"content":"next", "type":"message", "role":"user"}`
+	for _, orphanCount := range []int{65, 4096} {
+		t.Run(fmt.Sprint(orphanCount), func(t *testing.T) {
+			var body strings.Builder
+			body.WriteString(`{"model":"gpt-6.3-astra","stream":true,"input":[` + before)
+			for i := 0; i < orphanCount; i++ {
+				fmt.Fprintf(&body, `,{"type":"function_call_output","call_id":"orphan_%d","output":"drop"}`, i)
+			}
+			body.WriteString(`,` + after + `,` + last + `]}`)
+
+			upstream := instructionsEchoUpstream("null")
+			_, _, err := instructionsEchoForward(t, instructionsEchoOAuthAccount(false), upstream, body.String())
+			require.NoError(t, err)
+
+			items := gjson.GetBytes(upstream.lastBody, "input").Array()
+			require.Len(t, items, 4)
+			require.Equal(t, before, items[1].Raw)
+			require.Equal(t, after, items[2].Raw)
+			require.Equal(t, last, items[3].Raw)
+		})
+	}
+}
+
+func TestCodexCachePreservingRequest_ManyEditsAndLongDeletions(t *testing.T) {
+	const changedCount = 2048
+	const deleted = `"deleted",`
+	const first = `{"z":1.0, "a":[{"\u0078":9007199254740993,"n":"<tag>"}]}`
+	const second = `{"a": [{"n":"\u003ctag>","x":9007199254740993}], "z":1.0}`
+	const invalid = `{"a":{"x":0,"\u0078":1}},{"b":"\uD800"},{"n":1},{"nil": null},`
+	raw := []byte(`{"input":[` + strings.Repeat(`{"v":"old"},`, changedCount) + strings.Repeat(deleted, 128) +
+		invalid + first + `,` + strings.Repeat(deleted, 128) + second + `]}`)
+
+	var decoded map[string]any
+	const reencoded = `{"a":{"x":1}},{"b":"�"},{"n":1.0},{"nil":null},`
+	const changed = `{"v":"new"},`
+	err := decodeOpenAIJSONUseNumber([]byte(`{"input":[`+strings.Repeat(changed, changedCount)+reencoded+first+`,`+second+`]}`), &decoded)
+	require.NoError(t, err)
+	decoded["input"].([]any)[changedCount+3].(map[string]any)["nil"] = []any(nil)
+
+	out, err := marshalCodexCachePreservingRequest(raw, decoded)
+	require.NoError(t, err)
+	require.Equal(t, `[`+strings.Repeat(changed, changedCount)+reencoded+first+`,`+second+`]`, gjson.GetBytes(out, "input").Raw)
 }
 
 func TestCodexCachePreservingRequest_NeverRestoresRemovedFieldsOrDuplicateKeys(t *testing.T) {

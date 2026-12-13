@@ -7,14 +7,10 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"slices"
 
 	"github.com/tidwall/gjson"
 )
-
-func unchangedCodexJSON(raw []byte, transformed any) bool {
-	dec := jsontext.NewDecoder(bytes.NewBuffer(nil))
-	return unchangedCodexJSONWithDecoder(dec, raw, transformed)
-}
 
 // unchangedCodexJSONWithDecoder checks strict RFC 7493 JSON validity (rejecting
 // duplicate keys, lone surrogates, and trailing tokens) and semantic equality
@@ -90,6 +86,45 @@ func codexJSONEquals(dec *jsontext.Decoder, v any) bool {
 	}
 }
 
+// codexRawItemIndex indexes the remaining items once when local alignment fails.
+// The keys normalize object order and string escapes and preserve number spelling.
+type codexRawItemIndex struct {
+	positions map[string][]int
+	buf       bytes.Buffer
+	enc       jsontext.Encoder
+}
+
+func (idx *codexRawItemIndex) encodeKey(raw []byte) error {
+	idx.buf.Reset()
+	idx.enc.Reset(&idx.buf, jsontext.ReorderRawObjects(true))
+	return idx.enc.WriteValue(raw)
+}
+
+func (idx *codexRawItemIndex) find(dec *jsontext.Decoder, item any, encoded []byte, rawItems [][]byte, start int) int {
+	if idx.positions == nil {
+		idx.positions = make(map[string][]int, len(rawItems)-start)
+		for i := start; i < len(rawItems); i++ {
+			if err := idx.encodeKey(rawItems[i]); err != nil {
+				// A malformed value cannot be reused.
+				continue
+			}
+			key := idx.buf.String()
+			idx.positions[key] = append(idx.positions[key], i)
+		}
+	}
+	if err := idx.encodeKey(encoded); err != nil {
+		return -1
+	}
+	positions := idx.positions[string(idx.buf.Bytes())]
+	at, _ := slices.BinarySearch(positions, start)
+	// Verify the candidate itself before reuse, since marshaling can make
+	// distinct Go values look identical.
+	if at == len(positions) || !unchangedCodexJSONWithDecoder(dec, rawItems[positions[at]], item) {
+		return -1
+	}
+	return positions[at]
+}
+
 // marshalCodexCachePreservingRequest serializes decoded while reusing the raw
 // JSON bytes of unchanged tools and input items from rawBody so key order and
 // formatting stay stable across passthrough/WS and non-passthrough HTTP routes.
@@ -158,62 +193,46 @@ func marshalCodexCachePreservingRequest(rawBody []byte, decoded map[string]any) 
 	}
 	out = append(out, `"input":[`...)
 
+	var rawIndex codexRawItemIndex
 	rawIdx := 0
+	// Stay on indexed lookups after a miss to avoid rereading the same raw item.
+	aligned := true
 	for i, item := range input {
 		if i > 0 {
 			out = append(out, ',')
 		}
-		if rawIdx < len(rawItems) && unchangedCodexJSONWithDecoder(dec, rawItems[rawIdx], item) {
-			out = append(out, rawItems[rawIdx]...)
-			rawIdx++
-			continue
-		}
-		if rawIdx < len(rawItems) {
-			inserted := false
+		locallyMatched := false
+		if aligned && rawIdx < len(rawItems) {
+			if unchangedCodexJSONWithDecoder(dec, rawItems[rawIdx], item) {
+				out = append(out, rawItems[rawIdx]...)
+				rawIdx++
+				continue
+			}
 			for k := i + 1; k < len(input) && k <= i+4; k++ {
 				if unchangedCodexJSONWithDecoder(dec, rawItems[rawIdx], input[k]) {
-					inserted = true
+					locallyMatched = true
 					break
 				}
 			}
-			if inserted {
-				encoded, err := marshalOpenAIUpstreamJSON(item)
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, encoded...)
-				continue
+			if !locallyMatched && rawIdx+1 < len(rawItems) && i+1 < len(input) && unchangedCodexJSONWithDecoder(dec, rawItems[rawIdx+1], input[i+1]) {
+				rawIdx++
+				locallyMatched = true
 			}
-		}
-		if rawIdx+1 < len(rawItems) && i+1 < len(input) && unchangedCodexJSONWithDecoder(dec, rawItems[rawIdx+1], input[i+1]) {
-			encoded, err := marshalOpenAIUpstreamJSON(item)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, encoded...)
-			rawIdx++
-			continue
-		}
-		matchedDeleted := false
-		for j := rawIdx + 1; j < len(rawItems) && j <= rawIdx+64; j++ {
-			if unchangedCodexJSONWithDecoder(dec, rawItems[j], item) {
-				out = append(out, rawItems[j]...)
-				rawIdx = j + 1
-				matchedDeleted = true
-				break
-			}
-		}
-		if matchedDeleted {
-			continue
 		}
 		encoded, err := marshalOpenAIUpstreamJSON(item)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, encoded...)
-		if rawIdx < len(rawItems) && len(input)-i == len(rawItems)-rawIdx {
-			rawIdx++
+		if !locallyMatched && rawIdx < len(rawItems) {
+			match := rawIndex.find(dec, item, encoded, rawItems, rawIdx)
+			aligned = match >= 0
+			if aligned {
+				out = append(out, rawItems[match]...)
+				rawIdx = match + 1
+				continue
+			}
 		}
+		out = append(out, encoded...)
 	}
 	return append(out, ']', '}'), nil
 }
