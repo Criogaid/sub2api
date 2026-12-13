@@ -213,17 +213,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return text
 	}
 
-	// 图片工具声明参与路由和计费，配套说明只写入本轮出站请求，不属于客户端历史。
 	withImageBridgeInstructions := func(payload []byte) ([]byte, error) {
-		var body map[string]any
-		if err := decodeOpenAIJSONUseNumber(payload, &body); err != nil {
-			return nil, err
+		out, added, err := appendCodexImageBridgeInstructionsRaw(payload)
+		if added {
+			logOpenAIWSModeInfo("ingress_ws_codex_image_bridge_instructions_added account_id=%d", account.ID)
 		}
-		if !applyCodexImageGenerationBridgeInstructions(body) {
-			return payload, nil
-		}
-		logOpenAIWSModeInfo("ingress_ws_codex_image_bridge_instructions_added account_id=%d", account.ID)
-		return marshalOpenAIUpstreamJSON(body)
+		return out, err
 	}
 	ingressSessionOriginalModel := ""
 	activeTurnMetadata := ""

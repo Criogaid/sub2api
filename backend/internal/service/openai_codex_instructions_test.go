@@ -13,6 +13,25 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestCodexImageBridgeRawMatchesConvertedBody(t *testing.T) {
+	for _, input := range []string{
+		`[]`, `"draw"`,
+		`[{"type":"additional_tools"},{"role":"developer","content":"rules"},{"role":"user","content":"<sub2api-codex-image-generation>"}]`,
+		`[{"role":"user","content":"draw"},{"role":"system","content":[{"type":"input_text","text":"\u003csub2api-codex-"},{"type":"text","text":"image-generation>"}]}]`,
+	} {
+		body := []byte(`{"model":"gpt-5.5","tools":[{"type":"image_generation"}],"input":` + input + `}`)
+		var decoded map[string]any
+		require.NoError(t, decodeOpenAIJSONUseNumber(body, &decoded))
+		changed := applyCodexImageGenerationBridgeInstructions(decoded)
+		want, err := marshalOpenAIUpstreamJSON(decoded)
+		require.NoError(t, err)
+		got, added, err := appendCodexImageBridgeInstructionsRaw(body)
+		require.NoError(t, err)
+		require.Equal(t, changed, added)
+		require.JSONEq(t, string(want), string(got))
+	}
+}
+
 func requireCodexDeveloperInstructions(t *testing.T, body []byte, index int, want string) {
 	t.Helper()
 	require.False(t, gjson.GetBytes(body, "instructions").Exists())

@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -95,6 +96,57 @@ func codexRawUserMessage(input gjson.Result) string {
 		return ""
 	}
 	return `{"type":"message","role":"user","content":` + input.Raw + `}`
+}
+
+// WS 入口已确认启用图片桥接。重放后只检查最终模型与指令消息，保留原始工具和历史正文。
+func appendCodexImageBridgeInstructionsRaw(body []byte) ([]byte, bool, error) {
+	root := parseRawJSONView(body)
+	if isCodexSparkModel(root.Get("model").String()) {
+		return body, false, nil
+	}
+	input := root.Get("input")
+	if !input.IsArray() || hasDuplicateJSONObjectKeys(root) {
+		var decoded map[string]any
+		if err := decodeOpenAIJSONUseNumber(body, &decoded); err != nil {
+			return nil, false, err
+		}
+		if !applyCodexImageGenerationBridgeInstructions(decoded) {
+			return body, false, nil
+		}
+		out, err := marshalOpenAIUpstreamJSON(decoded)
+		return out, err == nil, err
+	}
+	if inst := root.Get("instructions"); inst.Type == gjson.String && strings.Contains(inst.String(), codexImageGenerationBridgeMarker) {
+		return body, false, nil
+	}
+	var items []string
+	at := 0
+	var decodeErr error
+	found := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		role, kind := item.Get("role").String(), item.Get("type")
+		if len(items) == at && (role == "developer" || kind.String() == "additional_tools") {
+			at++
+		}
+		if (role == "developer" || role == "system") && (!kind.Exists() || kind.String() == "message") {
+			var msg map[string]any
+			decodeErr = decodeOpenAIJSONUseNumber([]byte(item.Raw), &msg)
+			found = strings.Contains(extractTextFromContent(msg["content"]), codexImageGenerationBridgeMarker)
+			if decodeErr != nil || found {
+				return false
+			}
+		}
+		items = append(items, item.Raw)
+		return true
+	})
+	if decodeErr != nil || found {
+		return body, false, decodeErr
+	}
+	message, err := marshalOpenAIUpstreamJSON(newCodexDeveloperInputMessage(codexImageGenerationBridgeText))
+	if err != nil {
+		return nil, false, err
+	}
+	return replaceOpenAIRawInput(body, input, slices.Insert(items, at, string(message))), true, nil
 }
 
 // rewriteCodexRawInputArray 保留 input 内的原有分隔符及未改写项的字节。
