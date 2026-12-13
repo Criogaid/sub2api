@@ -1589,15 +1589,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	lastTurnReplayInputComplete := false
 	currentTurnReplayInput := []json.RawMessage(nil)
 	currentTurnReplayInputExists := false
+	var replayHasFunctionCallOutput bool
 	lastTurnUpstreamModel := ""
 	lastTurnImageBridgeEnabled := false
 	lastTurnMigratedInstructions := ""
 	skipBeforeTurn := false
 	hasCurrentOrReplayFunctionCallOutput := func(payload []byte) bool {
-		if openAIWSRawPayloadHasToolCallOutput(payload) {
-			return true
-		}
-		return currentTurnReplayInputExists && openAIWSRawItemsHasFunctionCallOutput(currentTurnReplayInput)
+		return replayHasFunctionCallOutput || openAIWSRawPayloadHasToolCallOutput(payload)
 	}
 	resetSessionLease := func(markBroken bool) {
 		if sessionLease == nil {
@@ -1827,7 +1825,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			currentTurnReplayInput = nextReplayInput
 			currentTurnReplayInputExists = nextReplayInputExists
 		}
-		replayHasFunctionCallOutput := currentTurnReplayInputExists &&
+		replayHasFunctionCallOutput = currentTurnReplayInputExists &&
 			openAIWSRawItemsHasFunctionCallOutput(currentTurnReplayInput)
 		hasFunctionCallOutput = hasFunctionCallOutput || replayHasFunctionCallOutput
 		currentInstructions := extractNonEmptyCodexInstructions(currentPayload)
