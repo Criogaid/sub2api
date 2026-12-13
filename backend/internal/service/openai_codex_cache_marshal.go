@@ -1,22 +1,93 @@
 package service
 
 import (
+	"bytes"
+	"encoding/json"
 	"encoding/json/jsontext"
+	"errors"
+	"io"
 	"maps"
-	"reflect"
 
 	"github.com/tidwall/gjson"
 )
 
-// unchangedCodexJSON reports whether raw is valid non-duplicate-key JSON whose
-// decoded value matches transformed under json.Decoder UseNumber semantics.
-func unchangedCodexJSON(raw gjson.Result, transformed any) bool {
-	if !raw.Exists() {
+func unchangedCodexJSON(raw []byte, transformed any) bool {
+	dec := jsontext.NewDecoder(bytes.NewBuffer(nil))
+	return unchangedCodexJSONWithDecoder(dec, raw, transformed)
+}
+
+// unchangedCodexJSONWithDecoder checks strict RFC 7493 JSON validity (rejecting
+// duplicate keys, lone surrogates, and trailing tokens) and semantic equality
+// against transformed without allocating a second object tree.
+func unchangedCodexJSONWithDecoder(dec *jsontext.Decoder, raw []byte, transformed any) bool {
+	if len(raw) == 0 {
 		return false
 	}
-	data := jsontext.Value(raw.Raw)
-	var original any
-	return data.IsValid() && decodeOpenAIJSONUseNumber(data, &original) == nil && reflect.DeepEqual(original, transformed)
+	dec.Reset(bytes.NewBuffer(raw))
+	if !codexJSONEquals(dec, transformed) {
+		return false
+	}
+	_, err := dec.ReadToken()
+	return errors.Is(err, io.EOF)
+}
+
+func codexJSONEquals(dec *jsontext.Decoder, v any) bool {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return false
+	}
+	switch tok.Kind() {
+	case 'n':
+		return v == nil
+	case 't':
+		b, ok := v.(bool)
+		return ok && b
+	case 'f':
+		b, ok := v.(bool)
+		return ok && !b
+	case '"':
+		s, ok := v.(string)
+		return ok && tok.String() == s
+	case '0':
+		num, ok := v.(json.Number)
+		return ok && tok.String() == string(num)
+	case '[':
+		arr, ok := v.([]any)
+		if !ok || arr == nil {
+			return false
+		}
+		for i := 0; i < len(arr); i++ {
+			if dec.PeekKind() == ']' || !codexJSONEquals(dec, arr[i]) {
+				return false
+			}
+		}
+		end, err := dec.ReadToken()
+		return err == nil && end.Kind() == ']'
+	case '{':
+		m, ok := v.(map[string]any)
+		if !ok || m == nil {
+			return false
+		}
+		matched := 0
+		for dec.PeekKind() != '}' {
+			keyTok, err := dec.ReadToken()
+			if err != nil || keyTok.Kind() != '"' {
+				return false
+			}
+			val, exists := m[keyTok.String()]
+			if !exists {
+				return false
+			}
+			matched++
+			if !codexJSONEquals(dec, val) {
+				return false
+			}
+		}
+		end, err := dec.ReadToken()
+		return err == nil && end.Kind() == '}' && matched == len(m)
+	default:
+		return false
+	}
 }
 
 // marshalCodexCachePreservingRequest serializes decoded while reusing the raw
@@ -27,63 +98,71 @@ func marshalCodexCachePreservingRequest(rawBody []byte, decoded map[string]any) 
 	if !ok || input == nil {
 		return marshalOpenAIUpstreamJSON(decoded)
 	}
-	original := gjson.GetManyBytes(rawBody, "input", "tools")
+	root := parseRawJSONView(rawBody)
+	originalInput := root.Get("input")
+	originalTools := root.Get("tools")
+
+	var rawTools []byte
+	if originalTools.Exists() {
+		rawTools = openAIWSRawMessageFromResult(rawBody, originalTools)
+	}
+	dec := jsontext.NewDecoder(bytes.NewBuffer(nil))
+
 	fields := maps.Clone(decoded)
 	delete(fields, "input")
 	tools, present := fields["tools"]
-	keepTools := present && unchangedCodexJSON(original[1], tools)
+	keepTools := present && unchangedCodexJSONWithDecoder(dec, rawTools, tools)
 	if keepTools {
 		delete(fields, "tools")
 	}
-	out, err := marshalOpenAIUpstreamJSON(fields)
+	fieldsBytes, err := marshalOpenAIUpstreamJSON(fields)
 	if err != nil {
 		return nil, err
 	}
-	out = out[:len(out)-1]
+
+	var rawItems [][]byte
+	if originalInput.IsArray() {
+		originalInput.ForEach(func(_, item gjson.Result) bool {
+			rawItems = append(rawItems, openAIWSRawMessageFromResult(rawBody, item))
+			return true
+		})
+	}
+
+	capHint := len(fieldsBytes) + 16
+	if keepTools {
+		capHint += len(rawTools) + 10
+	}
+	if len(input) >= len(rawItems) {
+		capHint += len(originalInput.Raw) + 64
+	} else {
+		capHint += len(originalInput.Raw)/2 + 64
+	}
+	out := make([]byte, 0, capHint)
+	out = append(out, fieldsBytes[:len(fieldsBytes)-1]...)
 	if len(fields) > 0 {
 		out = append(out, ',')
 	}
 	if keepTools {
 		out = append(out, `"tools":`...)
-		out = append(out, original[1].Raw...)
+		out = append(out, rawTools...)
 		out = append(out, ',')
 	}
 	out = append(out, `"input":[`...)
-
-	rawItems := original[0].Array()
-	rawDecoded := make([]any, len(rawItems))
-	rawState := make([]int8, len(rawItems)) // 0=unchecked, -1=invalid, 1=decoded
-	matchRaw := func(j int, target any) bool {
-		if j < 0 || j >= len(rawItems) {
-			return false
-		}
-		if rawState[j] == 0 {
-			data := jsontext.Value(rawItems[j].Raw)
-			var parsed any
-			if data.IsValid() && decodeOpenAIJSONUseNumber(data, &parsed) == nil {
-				rawDecoded[j] = parsed
-				rawState[j] = 1
-			} else {
-				rawState[j] = -1
-			}
-		}
-		return rawState[j] == 1 && reflect.DeepEqual(rawDecoded[j], target)
-	}
 
 	rawIdx := 0
 	for i, item := range input {
 		if i > 0 {
 			out = append(out, ',')
 		}
-		if rawIdx < len(rawItems) && matchRaw(rawIdx, item) {
-			out = append(out, rawItems[rawIdx].Raw...)
+		if rawIdx < len(rawItems) && unchangedCodexJSONWithDecoder(dec, rawItems[rawIdx], item) {
+			out = append(out, rawItems[rawIdx]...)
 			rawIdx++
 			continue
 		}
 		if rawIdx < len(rawItems) {
 			inserted := false
 			for k := i + 1; k < len(input) && k <= i+4; k++ {
-				if matchRaw(rawIdx, input[k]) {
+				if unchangedCodexJSONWithDecoder(dec, rawItems[rawIdx], input[k]) {
 					inserted = true
 					break
 				}
@@ -97,7 +176,7 @@ func marshalCodexCachePreservingRequest(rawBody []byte, decoded map[string]any) 
 				continue
 			}
 		}
-		if rawIdx+1 < len(rawItems) && i+1 < len(input) && matchRaw(rawIdx+1, input[i+1]) {
+		if rawIdx+1 < len(rawItems) && i+1 < len(input) && unchangedCodexJSONWithDecoder(dec, rawItems[rawIdx+1], input[i+1]) {
 			encoded, err := marshalOpenAIUpstreamJSON(item)
 			if err != nil {
 				return nil, err
@@ -108,8 +187,8 @@ func marshalCodexCachePreservingRequest(rawBody []byte, decoded map[string]any) 
 		}
 		matchedDeleted := false
 		for j := rawIdx + 1; j < len(rawItems) && j <= rawIdx+16; j++ {
-			if matchRaw(j, item) {
-				out = append(out, rawItems[j].Raw...)
+			if unchangedCodexJSONWithDecoder(dec, rawItems[j], item) {
+				out = append(out, rawItems[j]...)
 				rawIdx = j + 1
 				matchedDeleted = true
 				break

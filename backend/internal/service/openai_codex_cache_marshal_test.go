@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -103,4 +104,227 @@ func TestCodexCachePreservingRequest_FallbackOnNonArrayOrEmptyOtherFields(t *tes
 	out2, err := marshalCodexCachePreservingRequest([]byte(`{"model":"gpt-6.3-astra","input":"plain-text"}`), nonSlice)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"model":"gpt-6.3-astra","input":"plain-text"}`, string(out2))
+}
+
+func TestCodexCachePreservingRequest_StreamingEqualityEdgeCases(t *testing.T) {
+	t.Run("nested duplicate keys rejected", func(t *testing.T) {
+		raw := []byte(`{"input":[{"role":"user","meta":{"x":1,"x":2}}]}`)
+		var decoded map[string]any
+		require.NoError(t, decodeOpenAIJSONUseNumber(raw, &decoded))
+		out, err := marshalCodexCachePreservingRequest(raw, decoded)
+		require.NoError(t, err)
+		require.Equal(t, `{"x":2}`, gjson.GetBytes(out, "input.0.meta").Raw)
+	})
+
+	t.Run("escaped duplicate keys rejected", func(t *testing.T) {
+		raw := []byte(`{"input":[{"role":"user","\u0072ole":"developer","content":"ok"}]}`)
+		var decoded map[string]any
+		require.NoError(t, decodeOpenAIJSONUseNumber(raw, &decoded))
+		out, err := marshalCodexCachePreservingRequest(raw, decoded)
+		require.NoError(t, err)
+		item := gjson.GetBytes(out, "input.0").Raw
+		require.Equal(t, 1, strings.Count(item, `"role"`))
+		require.Equal(t, "developer", gjson.GetBytes(out, "input.0.role").String())
+	})
+
+	t.Run("escaped single key preserved verbatim", func(t *testing.T) {
+		const rawItem = `{"\u0072ole":"user", "content":"ok"}`
+		raw := []byte(`{"input":[` + rawItem + `]}`)
+		var decoded map[string]any
+		require.NoError(t, decodeOpenAIJSONUseNumber(raw, &decoded))
+		out, err := marshalCodexCachePreservingRequest(raw, decoded)
+		require.NoError(t, err)
+		require.Equal(t, rawItem, gjson.GetBytes(out, "input.0").Raw)
+	})
+
+	t.Run("large integer precision preserved and number spelling mismatch rejected", func(t *testing.T) {
+		const rawItem = `{"role":"user", "big":9007199254740993}`
+		raw := []byte(`{"input":[` + rawItem + `,{"role":"user","n":1}]}`)
+		var decoded map[string]any
+		require.NoError(t, decodeOpenAIJSONUseNumber(raw, &decoded))
+		decoded["input"].([]any)[1].(map[string]any)["n"] = json.Number("1.0")
+		out, err := marshalCodexCachePreservingRequest(raw, decoded)
+		require.NoError(t, err)
+		require.Equal(t, rawItem, gjson.GetBytes(out, "input.0").Raw)
+		require.Equal(t, "1.0", gjson.GetBytes(out, "input.1.n").Raw)
+	})
+
+	t.Run("lone surrogate rejected and re-encoded", func(t *testing.T) {
+		raw := []byte(`{"input":[{"role":"user", "content":"\uD800"}]}`)
+		var decoded map[string]any
+		require.NoError(t, decodeOpenAIJSONUseNumber(raw, &decoded))
+		out, err := marshalCodexCachePreservingRequest(raw, decoded)
+		require.NoError(t, err)
+		require.NotContains(t, string(out), `\uD800`)
+	})
+
+	t.Run("missing vs null and nil vs empty containers", func(t *testing.T) {
+		require.False(t, unchangedCodexJSON([]byte(`{"a":null}`), map[string]any{}))
+		require.False(t, unchangedCodexJSON([]byte(`{}`), map[string]any{"a": nil}))
+		require.False(t, unchangedCodexJSON([]byte(`[]`), []any(nil)))
+		require.False(t, unchangedCodexJSON([]byte(`{}`), map[string]any(nil)))
+		require.True(t, unchangedCodexJSON([]byte(`[]`), []any{}))
+		require.True(t, unchangedCodexJSON([]byte(`{}`), map[string]any{}))
+		require.False(t, unchangedCodexJSON([]byte(`{"a":1}{"b":2}`), map[string]any{"a": json.Number("1")}))
+	})
+}
+
+func TestCodexInstructionsRaw_MultiSystemAndEdgeCases(t *testing.T) {
+	account := instructionsEchoOAuthAccount(false)
+	const model = "gpt-6.3-astra"
+	basePrompt := defaultCodexSynthInstructions(model)
+
+	t.Run("10 system messages rewritten with single base prompt", func(t *testing.T) {
+		var items []string
+		for i := 0; i < 10; i++ {
+			items = append(items, fmt.Sprintf(`{"role":"system","content":"rule-%d"}`, i))
+		}
+		items = append(items, `{"type":"message","role":"user","content":"hi"}`)
+		body := []byte(`{"model":"` + model + `","instructions":"extra","input":[` + strings.Join(items, ",") + `]}`)
+		out, err := rewriteCodexInstructionsRaw(account, body)
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(out, "instructions").Exists())
+		got := gjson.GetBytes(out, "input").Array()
+		require.Len(t, got, 13)
+		requireCodexDeveloperInstructions(t, out, 0, basePrompt)
+		requireCodexDeveloperInstructions(t, out, 1, "extra")
+		for i := 0; i < 10; i++ {
+			require.Equal(t, "developer", got[i+2].Get("role").String())
+			require.Equal(t, fmt.Sprintf("rule-%d", i), got[i+2].Get("content.0.text").String())
+		}
+		require.Equal(t, "user", got[12].Get("role").String())
+	})
+
+	t.Run("leading system message with official base prompt avoids duplicate", func(t *testing.T) {
+		body := []byte(`{"model":"` + model + `","input":[{"role":"system","content":"You are Codex, custom"},{"role":"user","content":"hi"}]}`)
+		out, err := rewriteCodexInstructionsRaw(account, body)
+		require.NoError(t, err)
+		got := gjson.GetBytes(out, "input").Array()
+		require.Len(t, got, 2)
+		require.Equal(t, "developer", got[0].Get("role").String())
+		require.Equal(t, "You are Codex, custom", got[0].Get("content.0.text").String())
+	})
+
+	t.Run("continuation with explicit instructions returns slice unchanged", func(t *testing.T) {
+		body := []byte(`{"model":"` + model + `","previous_response_id":"resp_1","instructions":"keep","input":[{"role":"user","content":"hi"}]}`)
+		out, err := rewriteCodexInstructionsRaw(account, body)
+		require.NoError(t, err)
+		require.Equal(t, string(body), string(out))
+	})
+
+	t.Run("continuation with whitespace instructions deletes only instructions", func(t *testing.T) {
+		const rawInput = `[{"type":"message", "role":"user","content":"hi"}]`
+		body := []byte(`{"model":"` + model + `","previous_response_id":"resp_1","instructions":"  ","input":` + rawInput + `}`)
+		out, err := rewriteCodexInstructionsRaw(account, body)
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(out, "instructions").Exists())
+		require.Equal(t, rawInput, gjson.GetBytes(out, "input").Raw)
+	})
+
+	t.Run("missing input field creates input array", func(t *testing.T) {
+		body := []byte(`{"model":"` + model + `","instructions":"rules"}`)
+		out, err := rewriteCodexInstructionsRaw(account, body)
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(out, "instructions").Exists())
+		got := gjson.GetBytes(out, "input").Array()
+		require.Len(t, got, 2)
+		requireCodexDeveloperInstructions(t, out, 0, basePrompt)
+		requireCodexDeveloperInstructions(t, out, 1, "rules")
+	})
+}
+
+func buildCodexBenchmarkBody(historyItems int, systemCount int, includeOfficialBase bool, extraInstructions string) []byte {
+	var toolsBuf strings.Builder
+	toolsBuf.WriteByte('[')
+	for i := 0; i < 60; i++ {
+		if i > 0 {
+			toolsBuf.WriteByte(',')
+		}
+		fmt.Fprintf(&toolsBuf, `{"type":"function","name":"tool_%d","description":"%s","parameters":{"type":"object","properties":{"arg":{"type":"string"}}}}`,
+			i, strings.Repeat("tool-desc-", 70))
+	}
+	toolsBuf.WriteByte(']')
+
+	var inputBuf strings.Builder
+	inputBuf.WriteByte('[')
+	wrote := false
+	appendItem := func(item string) {
+		if wrote {
+			inputBuf.WriteByte(',')
+		}
+		inputBuf.WriteString(item)
+		wrote = true
+	}
+	if includeOfficialBase {
+		appendItem(`{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are Codex, an agent based on GPT-6."}]}`)
+	}
+	for i := 0; i < systemCount; i++ {
+		appendItem(fmt.Sprintf(`{"role":"system","content":"system rule %d"}`, i))
+	}
+	payloadText := strings.Repeat("history-content-", 120)
+	for i := 0; i < historyItems; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		appendItem(fmt.Sprintf(`{"type":"message","role":%q,"content":"%s-%d"}`, role, payloadText, i))
+	}
+	inputBuf.WriteByte(']')
+
+	var body strings.Builder
+	body.WriteString(`{"model":"gpt-6.3-astra","stream":true,"tools":`)
+	body.WriteString(toolsBuf.String())
+	if extraInstructions != "" {
+		fmt.Fprintf(&body, `,"instructions":%q`, extraInstructions)
+	}
+	body.WriteString(`,"input":`)
+	body.WriteString(inputBuf.String())
+	body.WriteByte('}')
+	return []byte(body.String())
+}
+
+func BenchmarkCodexInstructionsRaw_OfficialFastPath(b *testing.B) {
+	account := instructionsEchoOAuthAccount(false)
+	body := buildCodexBenchmarkBody(200, 0, true, "")
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := rewriteCodexInstructionsRaw(account, body)
+		if err != nil || len(out) == 0 {
+			b.Fatalf("unexpected error=%v len=%d", err, len(out))
+		}
+	}
+}
+
+func BenchmarkCodexInstructionsRaw_Rewrite10Systems(b *testing.B) {
+	account := instructionsEchoOAuthAccount(false)
+	body := buildCodexBenchmarkBody(200, 10, false, "extra instructions")
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := rewriteCodexInstructionsRaw(account, body)
+		if err != nil || len(out) == 0 {
+			b.Fatalf("unexpected error=%v len=%d", err, len(out))
+		}
+	}
+}
+
+func BenchmarkMarshalCodexCachePreservingRequest_200Items(b *testing.B) {
+	raw := buildCodexBenchmarkBody(200, 0, false, "extra instructions")
+	var decoded map[string]any
+	if err := decodeOpenAIJSONUseNumber(raw, &decoded); err != nil {
+		b.Fatal(err)
+	}
+	moveCodexInstructionsToInput(decoded, "You are Codex base")
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := marshalCodexCachePreservingRequest(raw, decoded)
+		if err != nil || len(out) == 0 {
+			b.Fatalf("unexpected error=%v len=%d", err, len(out))
+		}
+	}
 }
