@@ -12,6 +12,25 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestOpenAIRequestBodyMapPreservesNumberAndJSONSemantics(t *testing.T) {
+	for _, raw := range []string{
+		`{"input":[{"id":900719925474099312345,"v":[1.00,-0,2e+10,null,true,"\uD800"]}],"model":"x"}`,
+		`{"a":{"nested":[1]},"a":{"other":false},"n":null,"n":42}`,
+		`{"n":1,"n":"text","k":3.14159265358979323846}`,
+		`{"input":[]}{}`, `{"input": [1,]}`, `[]`, `null`,
+	} {
+		var want map[string]any
+		err := decodeOpenAIJSONUseNumber([]byte(raw), &want)
+		got, gotErr := getOpenAIRequestBodyMap(nil, []byte(raw))
+		if err != nil {
+			require.Error(t, gotErr)
+			continue
+		}
+		require.NoError(t, gotErr)
+		require.Equal(t, want, got)
+	}
+}
+
 func unchangedCodexJSON(raw []byte, transformed any) bool {
 	dec := jsontext.NewDecoder(bytes.NewBuffer(nil))
 	return unchangedCodexJSONWithDecoder(dec, raw, transformed)

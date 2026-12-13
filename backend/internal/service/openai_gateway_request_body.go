@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -3292,9 +3294,24 @@ func isEmptyBase64DataURI(raw string) bool {
 	return true
 }
 
+// 直接从现有请求字节解码，避免流式 Decoder 先缓存整份请求。
+// 保持 UseNumber 的数字原文和 v1 对重复键、转义字符的处理。
+var openAIRequestDecodeOptions = jsonv2.JoinOptions(json.DefaultOptionsV1(),
+	jsonv2.WithUnmarshalers(jsonv2.UnmarshalFromFunc(func(dec *jsontext.Decoder, dst *any) error {
+		if dec.PeekKind() != '0' {
+			return errors.ErrUnsupported
+		}
+		raw, err := dec.ReadValue()
+		if err != nil {
+			return err
+		}
+		*dst = json.Number(raw)
+		return nil
+	})))
+
 func getOpenAIRequestBodyMap(_ *gin.Context, body []byte) (map[string]any, error) {
 	var reqBody map[string]any
-	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
+	if err := jsonv2.Unmarshal(body, &reqBody, openAIRequestDecodeOptions); err != nil {
 		return nil, fmt.Errorf("parse request: %w", err)
 	}
 	return reqBody, nil
