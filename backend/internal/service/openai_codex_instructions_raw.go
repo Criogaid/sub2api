@@ -119,6 +119,12 @@ func rewriteCodexInstructionsRaw(account *Account, body []byte) ([]byte, error) 
 	if account == nil || !account.UsesOpenAICodexProtocol() || account.Platform == PlatformGrok {
 		return body, nil
 	}
+	return rewriteCodexInstructionsRawWithBasePrompt(body, func(model string) string {
+		return codexOutboundBasePrompt(account, model)
+	})
+}
+
+func rewriteCodexInstructionsRawWithBasePrompt(body []byte, resolveBase func(model string) string) ([]byte, error) {
 	root := parseRawJSONView(body)
 	instructions := root.Get("instructions")
 	var instructionsValue any
@@ -139,6 +145,7 @@ func rewriteCodexInstructionsRaw(account *Account, body []byte) ([]byte, error) 
 	inputSupported := !input.Exists() || input.Type == gjson.Null || input.Type == gjson.String || inputIsArray
 
 	at := 0
+	inLeadingAdditionalTools := true
 	inLeadingPrefix := true
 	inputHasBase := false
 	hasSystem := false
@@ -147,15 +154,17 @@ func rewriteCodexInstructionsRaw(account *Account, body []byte) ([]byte, error) 
 		input.ForEach(func(_, item gjson.Result) bool {
 			itemCount++
 			if !item.IsObject() {
+				inLeadingAdditionalTools = false
 				inLeadingPrefix = false
 				return true
 			}
 			if item.Get("type").String() == "additional_tools" {
-				if inLeadingPrefix {
+				if inLeadingAdditionalTools {
 					at++
 				}
 				return true
 			}
+			inLeadingAdditionalTools = false
 			role := item.Get("role").String()
 			if role == "system" {
 				hasSystem = true
@@ -174,12 +183,12 @@ func rewriteCodexInstructionsRaw(account *Account, body []byte) ([]byte, error) 
 	}
 
 	basePrompt := ""
-	if !continuation && inputSupported && !inputHasBase {
+	if !continuation && inputSupported && !inputHasBase && resolveBase != nil {
 		model, _, err := decodeCodexJSONString(root.Get("model"))
 		if err != nil {
 			return body, fmt.Errorf("decode codex model: %w", err)
 		}
-		basePrompt = codexOutboundBasePrompt(account, strings.TrimSpace(model))
+		basePrompt = resolveBase(strings.TrimSpace(model))
 	}
 
 	deleteInstructions, prefix := planCodexInstructionsMove(instructionsValue, instructions.Exists(), inputSupported, continuation, inputHasBase, basePrompt)
@@ -240,134 +249,5 @@ func rewriteCodexInstructionsRaw(account *Account, body []byte) ([]byte, error) 
 		}
 		merged = append(merged, items[at:]...)
 	}
-	return applyCodexRawInputItems(body, merged)
-}
-
-// rewriteCodexSystemMessagesToDeveloperRaw rewrites role:"system" input items
-// to role:"developer" on raw request bytes without re-encoding untouched items.
-func rewriteCodexSystemMessagesToDeveloperRaw(body []byte) ([]byte, error) {
-	input := parseRawJSONView(body).Get("input")
-	if !input.IsArray() {
-		return body, nil
-	}
-	hasSystem := false
-	count := 0
-	input.ForEach(func(_, item gjson.Result) bool {
-		count++
-		if item.IsObject() && item.Get("role").String() == "system" {
-			hasSystem = true
-		}
-		return true
-	})
-	if !hasSystem {
-		return body, nil
-	}
-	items := make([]string, 0, count)
-	index := 0
-	var rewriteErr error
-	input.ForEach(func(_, item gjson.Result) bool {
-		if item.IsObject() && item.Get("role").String() == "system" {
-			rewritten, err := rewriteCodexSystemItemRaw(item, index)
-			if err != nil {
-				rewriteErr = err
-				return false
-			}
-			items = append(items, rewritten)
-		} else {
-			items = append(items, item.Raw)
-		}
-		index++
-		return true
-	})
-	if rewriteErr != nil {
-		return body, rewriteErr
-	}
-	return applyCodexRawInputItems(body, items)
-}
-
-// moveCodexInstructionsToInputRaw moves top-level instructions and missing
-// basePrompt into leading developer input on raw request bytes.
-func moveCodexInstructionsToInputRaw(body []byte, basePrompt string) ([]byte, error) {
-	root := parseRawJSONView(body)
-	instructions := root.Get("instructions")
-	var instructionsValue any
-	text, isString, err := decodeCodexJSONString(instructions)
-	if err != nil {
-		return body, fmt.Errorf("decode codex instructions: %w", err)
-	}
-	if isString {
-		instructionsValue = text
-	}
-	input := root.Get("input")
-	inputIsArray := input.IsArray()
-	inputSupported := !input.Exists() || input.Type == gjson.Null || input.Type == gjson.String || inputIsArray
-	prev := root.Get("previous_response_id")
-	continuation := prev.Type == gjson.String && strings.TrimSpace(prev.String()) != ""
-
-	at := 0
-	inLeadingPrefix := true
-	inputHasBase := false
-	count := 0
-	if inputIsArray {
-		input.ForEach(func(_, item gjson.Result) bool {
-			count++
-			if !inLeadingPrefix {
-				return true
-			}
-			if item.Get("type").String() == "additional_tools" {
-				at++
-				return true
-			}
-			if item.Get("role").String() == "developer" {
-				if !inputHasBase && codexRawItemHasOfficialBasePrompt(item) {
-					inputHasBase = true
-				}
-			} else {
-				inLeadingPrefix = false
-			}
-			return true
-		})
-	}
-
-	deleteInstructions, prefix := planCodexInstructionsMove(instructionsValue, instructions.Exists(), inputSupported, continuation, inputHasBase, basePrompt)
-	if !deleteInstructions && len(prefix) == 0 {
-		return body, nil
-	}
-
-	var items []string
-	if len(prefix) > 0 {
-		switch {
-		case inputIsArray:
-			items = make([]string, 0, count)
-			input.ForEach(func(_, item gjson.Result) bool {
-				items = append(items, item.Raw)
-				return true
-			})
-		case input.Type == gjson.String && strings.TrimSpace(input.String()) != "":
-			items = []string{`{"type":"message","role":"user","content":` + input.Raw + `}`}
-		}
-	}
-
-	if deleteInstructions {
-		next, err := sjson.DeleteBytes(body, "instructions")
-		if err != nil {
-			return body, fmt.Errorf("delete codex instructions: %w", err)
-		}
-		body = next
-	}
-	if len(prefix) == 0 {
-		return body, nil
-	}
-
-	merged := make([]string, 0, len(items)+len(prefix))
-	merged = append(merged, items[:at]...)
-	for _, message := range prefix {
-		raw, err := marshalOpenAIUpstreamJSON(message)
-		if err != nil {
-			return body, fmt.Errorf("marshal codex developer input: %w", err)
-		}
-		merged = append(merged, string(raw))
-	}
-	merged = append(merged, items[at:]...)
 	return applyCodexRawInputItems(body, merged)
 }

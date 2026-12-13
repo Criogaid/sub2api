@@ -117,6 +117,7 @@ func TestMoveCodexInstructionsToInput_Prefix(t *testing.T) {
 		{"Lite tools precede both instructions", `{"instructions":"  Follow project rules.  ","input":[` + tools + `,` + user + `]}`, basePrompt, `{"input":[` + tools + `,` + base + `,` + custom + `,` + user + `]}`, true},
 		{"client base in top-level instructions", `{"instructions":"You are Codex, client prompt.","input":[` + user + `]}`, basePrompt, `{"input":[` + clientBase + `,` + user + `]}`, true},
 		{"client base in input", `{"instructions":"  Follow project rules.  ","input":[` + tools + `,` + clientBase + `,` + user + `]}`, basePrompt, `{"input":[` + tools + `,` + custom + `,` + clientBase + `,` + user + `]}`, true},
+		{"developer before additional_tools inserts base at index 0", `{"input":[{"type":"message","role":"developer","content":"other"},` + tools + `,` + user + `]}`, basePrompt, `{"input":[` + base + `,{"type":"message","role":"developer","content":"other"},` + tools + `,` + user + `]}`, true},
 		{"continuation keeps custom instructions", withInstructions, basePrompt, withInstructions, false},
 		{"continuation removes blank instructions", `{"previous_response_id":"resp_1","instructions":" \t\n ","input":[` + user + `]}`, basePrompt, continuation, true},
 		{"continuation removes non-string instructions", `{"previous_response_id":"resp_1","instructions":{"text":"ignore"},"input":[` + user + `]}`, basePrompt, continuation, true},
@@ -139,7 +140,7 @@ func TestMoveCodexInstructionsToInput_Prefix(t *testing.T) {
 			require.NoError(t, err)
 			require.JSONEq(t, tc.want, string(mapBody))
 
-			rawBody, err := moveCodexInstructionsToInputRaw([]byte(tc.body), tc.base)
+			rawBody, err := rewriteCodexInstructionsRawWithBasePrompt([]byte(tc.body), func(string) string { return tc.base })
 			require.NoError(t, err)
 			require.JSONEq(t, string(mapBody), string(rawBody))
 			if !tc.wantModified {
@@ -165,7 +166,7 @@ func TestRewriteCodexSystemMessagesToDeveloperRaw(t *testing.T) {
 	mapBody, err := json.Marshal(reqBody)
 	require.NoError(t, err)
 
-	rawBody, err := rewriteCodexSystemMessagesToDeveloperRaw([]byte(body))
+	rawBody, err := rewriteCodexInstructionsRawWithBasePrompt([]byte(body), func(string) string { return "" })
 	require.NoError(t, err)
 	require.JSONEq(t, string(mapBody), string(rawBody))
 
@@ -178,7 +179,7 @@ func TestRewriteCodexSystemMessagesToDeveloperRaw(t *testing.T) {
 
 func TestRewriteCodexSystemMessagesToDeveloperRaw_LeavesObjectInputUnchanged(t *testing.T) {
 	body := []byte(`{"input":{"0":{"type":"message", "role":"system", "content":"Leave this alone"}}}`)
-	rawBody, err := rewriteCodexSystemMessagesToDeveloperRaw(body)
+	rawBody, err := rewriteCodexInstructionsRawWithBasePrompt(body, func(string) string { return "" })
 	require.NoError(t, err)
 	require.Equal(t, string(body), string(rawBody))
 }

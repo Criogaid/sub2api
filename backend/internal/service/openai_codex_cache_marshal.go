@@ -122,6 +122,7 @@ func marshalCodexCachePreservingRequest(rawBody []byte, decoded map[string]any) 
 
 	var rawItems [][]byte
 	if originalInput.IsArray() {
+		rawItems = make([][]byte, 0, len(input))
 		originalInput.ForEach(func(_, item gjson.Result) bool {
 			rawItems = append(rawItems, openAIWSRawMessageFromResult(rawBody, item))
 			return true
@@ -134,6 +135,14 @@ func marshalCodexCachePreservingRequest(rawBody []byte, decoded map[string]any) 
 	}
 	if len(input) >= len(rawItems) {
 		capHint += len(originalInput.Raw) + 64
+		if extra := len(input) - len(rawItems); extra > 0 {
+			capHint += extra * 160
+			for i := 0; i < len(input) && i < extra+2; i++ {
+				if m, ok := input[i].(map[string]any); ok && m["role"] == "developer" {
+					capHint += len(extractTextFromContent(m["content"]))
+				}
+			}
+		}
 	} else {
 		capHint += len(originalInput.Raw)/2 + 64
 	}
@@ -186,7 +195,7 @@ func marshalCodexCachePreservingRequest(rawBody []byte, decoded map[string]any) 
 			continue
 		}
 		matchedDeleted := false
-		for j := rawIdx + 1; j < len(rawItems) && j <= rawIdx+16; j++ {
+		for j := rawIdx + 1; j < len(rawItems) && j <= rawIdx+64; j++ {
 			if unchangedCodexJSONWithDecoder(dec, rawItems[j], item) {
 				out = append(out, rawItems[j]...)
 				rawIdx = j + 1

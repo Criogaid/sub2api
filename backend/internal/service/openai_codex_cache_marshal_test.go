@@ -75,6 +75,26 @@ func TestCodexCachePreservingRequest_MultiInsertModifyAndDelete(t *testing.T) {
 	require.Equal(t, "rules", items[3].Get("content.0.text").String())
 	require.Equal(t, rawUserBefore, items[4].Raw)
 	require.Equal(t, rawUserAfter, items[5].Raw)
+
+	t.Run("20 consecutive deletions keep surviving raw items", func(t *testing.T) {
+		var rawList []string
+		rawList = append(rawList, rawUserBefore)
+		for i := 0; i < 20; i++ {
+			rawList = append(rawList, fmt.Sprintf(`{"type":"function_call_output", "call_id":"orphan_%d","output":"drop"}`, i))
+		}
+		rawList = append(rawList, rawUserAfter)
+		raw20 := []byte(`{"model":"gpt-6.3-astra","input":[` + strings.Join(rawList, ",") + `]}`)
+		var decoded20 map[string]any
+		require.NoError(t, decodeOpenAIJSONUseNumber(raw20, &decoded20))
+		in := decoded20["input"].([]any)
+		decoded20["input"] = []any{in[0], in[len(in)-1]}
+		out20, err := marshalCodexCachePreservingRequest(raw20, decoded20)
+		require.NoError(t, err)
+		got := gjson.GetBytes(out20, "input").Array()
+		require.Len(t, got, 2)
+		require.Equal(t, rawUserBefore, got[0].Raw)
+		require.Equal(t, rawUserAfter, got[1].Raw)
+	})
 }
 
 func TestCodexCachePreservingRequest_NeverRestoresRemovedFieldsOrDuplicateKeys(t *testing.T) {

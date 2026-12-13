@@ -119,6 +119,14 @@ var CodexGPT61SolMetadata []byte
 //go:embed codex_gpt61_terra.json
 var CodexGPT61TerraMetadata []byte
 
+var (
+	instructionsGPT63Astra = codexInstructionsTemplate(CodexGPT63AstraMetadata)
+	instructionsGPT62Sol   = codexInstructionsTemplate(CodexGPT62SolMetadata)
+	instructionsGPT62Astra = codexInstructionsTemplate(CodexGPT62AstraMetadata)
+	instructionsGPT61Sol   = codexInstructionsTemplate(CodexGPT61SolMetadata)
+	instructionsGPT61Terra = codexInstructionsTemplate(CodexGPT61TerraMetadata)
+)
+
 // codexInstructionsTemplate returns the base prompt bundled in an official
 // Codex model descriptor.
 func codexInstructionsTemplate(descriptor []byte) string {
@@ -199,15 +207,15 @@ func CodexBaseInstructionsForModel(model string) string {
 	canonical := CanonicalizeOpenAIModelAliasSpelling(model)
 	switch {
 	case GPT63ModelID(canonical) == "gpt-6.3-astra":
-		return codexInstructionsTemplate(CodexGPT63AstraMetadata)
+		return instructionsGPT63Astra
 	case GPT62ModelID(canonical) == "gpt-6.2-sol":
-		return codexInstructionsTemplate(CodexGPT62SolMetadata)
+		return instructionsGPT62Sol
 	case GPT62ModelID(canonical) == "gpt-6.2-astra":
-		return codexInstructionsTemplate(CodexGPT62AstraMetadata)
+		return instructionsGPT62Astra
 	case IsGPT61SolModelSpelling(canonical):
-		return codexInstructionsTemplate(CodexGPT61SolMetadata)
+		return instructionsGPT61Sol
 	case IsGPT61TerraModelSpelling(canonical):
-		return codexInstructionsTemplate(CodexGPT61TerraMetadata)
+		return instructionsGPT61Terra
 	case IsGPT6SolOrLunaModelSpelling(canonical):
 		if canonical == "gpt-6-sol" || strings.HasPrefix(canonical, "gpt-6-sol-") {
 			if v := strings.TrimSpace(instructionsGPT6Sol); v != "" {
