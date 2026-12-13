@@ -826,7 +826,15 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_CodexImageBridge
 
 	litePayload := requestToJSONString(captureConn.writes[1])
 	require.False(t, gjson.Get(litePayload, `tools.#(type=="image_generation")`).Exists())
-	require.NotContains(t, litePayload, codexImageGenerationBridgeMarker)
+	requireNoImageBridge := func(payload string) {
+		t.Helper()
+		for _, item := range gjson.Get(payload, "input").Array() {
+			for _, part := range item.Get("content").Array() {
+				require.NotContains(t, part.Get("text").String(), codexImageGenerationBridgeMarker)
+			}
+		}
+	}
+	requireNoImageBridge(litePayload)
 	require.Equal(t, "exec", gjson.Get(litePayload, `input.#(type=="additional_tools").tools.0.name`).String())
 	require.Contains(t, gjson.Get(litePayload, `input.#(type=="additional_tools").tools.0.description`).String(), "image_gen.imagegen")
 	require.False(t, gjson.Get(litePayload, `tools.#(type=="namespace")`).Exists())
@@ -842,7 +850,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_CodexImageBridge
 	require.True(t, gjson.Get(functionPayload, `tools.#(name=="image_gen.imagegen")`).Exists())
 	require.False(t, gjson.Get(functionPayload, `tools.#(type=="image_generation")`).Exists())
 	require.False(t, gjson.Get(functionPayload, "tool_choice").Exists())
-	require.NotContains(t, functionPayload, codexImageGenerationBridgeMarker)
+	requireNoImageBridge(functionPayload)
 }
 
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_DedicatedModeDoesNotReuseConnAcrossSessions(t *testing.T) {
@@ -4817,7 +4825,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_CodexRawInstruct
 	const model = "gpt-5.3-codex"
 	const create = `{"type":"response.create","model":"` + model + `","store":true,`
 	basePrompt := defaultCodexSynthInstructions(model)
-	exchange := func(t *testing.T, requests ...string) [][]byte {
+	exchange := func(t *testing.T, firstOutput string, requests ...string) [][]byte {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -4837,8 +4845,12 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_CodexRawInstruct
 					return
 				}
 				upstreamFrames <- frame
-				responseIDs := [...]string{"resp_first", "resp_second"}
-				event := `{"type":"response.completed","response":{"id":"` + responseIDs[i] + `","model":"` + model + `"}}`
+				responseIDs := [...]string{"resp_first", "resp_second", "resp_third"}
+				output := "[]"
+				if i == 0 {
+					output = firstOutput
+				}
+				event := `{"type":"response.completed","response":{"id":"` + responseIDs[i] + `","model":"` + model + `","output":` + output + `}}`
 				if err := conn.Write(ctx, coderws.MessageText, []byte(event)); err != nil {
 					upstreamErr <- err
 					return
@@ -4908,11 +4920,76 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_CodexRawInstruct
 		return frames
 	}
 
+	t.Run("changed instructions replace earlier guidance across three turns", func(t *testing.T) {
+		const first = `{"type":"response.create","model":"gpt-5.5","store":false,`
+		frames := exchange(t, "[]",
+			first+`"instructions":"French only","input":"seed"}`,
+			first+`"previous_response_id":"resp_first","input":"follow-up"}`,
+			first+`"previous_response_id":"resp_second","instructions":"French only","input":"again"}`,
+		)
+		require.False(t, gjson.GetBytes(frames[1], "previous_response_id").Exists())
+		require.NotContains(t, string(frames[1]), "French only")
+		require.Len(t, gjson.GetBytes(frames[1], "input").Array(), 3)
+		require.Equal(t, 1, strings.Count(string(frames[2]), "French only"))
+		require.Equal(t, "seed", gjson.GetBytes(frames[2], "input.2.content").String())
+		require.Equal(t, "follow-up", gjson.GetBytes(frames[2], "input.3.content").String())
+		require.Equal(t, "again", gjson.GetBytes(frames[2], "input.4.content").String())
+	})
+
+	t.Run("full replay uses the current model and rules", func(t *testing.T) {
+		const user = `{"type":"message","role":"user","content":"seed"}`
+		frames := exchange(t, "[]",
+			`{"type":"response.create","model":"gpt-5.5","store":false,"instructions":"old rules","input":[`+user+`]}`,
+			`{"type":"response.create","model":"gpt-5.6-sol","store":false,"previous_response_id":"resp_first","instructions":"new rules","input":[`+user+`,{"role":"user","content":"next"}]}`,
+		)
+		require.False(t, gjson.GetBytes(frames[1], "previous_response_id").Exists())
+		requireCodexDeveloperInstructions(t, frames[1], 0, defaultCodexSynthInstructions("gpt-5.6-sol"))
+		requireCodexDeveloperInstructions(t, frames[1], 1, "new rules")
+		require.Len(t, gjson.GetBytes(frames[1], "input").Array(), 4)
+		require.Equal(t, "seed", gjson.GetBytes(frames[1], "input.2.content").String())
+		require.Equal(t, "next", gjson.GetBytes(frames[1], "input.3.content").String())
+	})
+
+	t.Run("stored response with search keeps assistant output when instructions are omitted", func(t *testing.T) {
+		const answer = `[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first answer"}]}]`
+		const start = create + `"tools":[{"type":"web_search"}],`
+		frames := exchange(t, answer,
+			start+`"instructions":"old rules","input":"seed"}`,
+			start+`"previous_response_id":"resp_first","input":"follow-up"}`,
+		)
+		require.False(t, gjson.GetBytes(frames[1], "previous_response_id").Exists())
+		require.NotContains(t, string(frames[1]), "old rules")
+		requireCodexDeveloperInstructions(t, frames[1], 0, basePrompt)
+		require.Equal(t, "seed", gjson.GetBytes(frames[1], "input.1.content").String())
+		require.Equal(t, "first answer", gjson.GetBytes(frames[1], "input.2.content.0.text").String())
+		require.Equal(t, "follow-up", gjson.GetBytes(frames[1], "input.3.content").String())
+	})
+
+	t.Run("stored response uses the new model template", func(t *testing.T) {
+		frames := exchange(t, "[]",
+			`{"type":"response.create","model":"gpt-5.5","store":true,"input":"seed"}`,
+			`{"type":"response.create","model":"gpt-5.6-sol","store":true,"previous_response_id":"resp_first","input":"next"}`,
+		)
+		require.False(t, gjson.GetBytes(frames[1], "previous_response_id").Exists())
+		requireCodexDeveloperInstructions(t, frames[1], 0, defaultCodexSynthInstructions("gpt-5.6-sol"))
+		require.Equal(t, "seed", gjson.GetBytes(frames[1], "input.1.content").String())
+		require.Equal(t, "next", gjson.GetBytes(frames[1], "input.2.content").String())
+	})
+
+	t.Run("implicit tool continuation sends only the delta", func(t *testing.T) {
+		const first = `{"type":"response.create","model":"gpt-5.5","store":false,"instructions":"same rules",`
+		const delta = `[{"type":"item_reference","id":"call_ref_1"},{"type":"function_call_output","call_id":"call_ref_1","output":"ok"}]`
+		frames := exchange(t, "[]", first+`"input":"seed"}`, first+`"input":`+delta+`}`)
+		require.Equal(t, "resp_first", gjson.GetBytes(frames[1], "previous_response_id").String())
+		require.False(t, gjson.GetBytes(frames[1], "instructions").Exists())
+		require.JSONEq(t, delta, gjson.GetBytes(frames[1], "input").Raw)
+	})
+
 	t.Run("tools across continuation", func(t *testing.T) {
 		const tools = `[{"type":"function", "name":"lookup","parameters":{"type":"object","properties":{"b":{"type":"integer"},"a":{"type":"string"}}}}]`
-		frames := exchange(t,
+		frames := exchange(t, "[]",
 			create+`"instructions":"Follow project rules.","input":[{"type":"message","role":"system","content":"Use project terms."},{"type":"message","role":"user","content":"Hi"}],"tools":`+tools+`}`,
-			create+`"previous_response_id":"resp_first","input":[{"type":"message","role":"user","content":"Continue"}],"tools":`+tools+`}`,
+			create+`"previous_response_id":"resp_first","instructions":"Follow project rules.","input":[{"type":"message","role":"user","content":"Continue"}],"tools":`+tools+`}`,
 		)
 		require.Len(t, gjson.GetBytes(frames[0], "input").Array(), 4)
 		requireCodexDeveloperInstructions(t, frames[0], 0, basePrompt)
@@ -4929,7 +5006,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_CodexRawInstruct
 
 	t.Run("string input", func(t *testing.T) {
 		const input = `"caf\u00e9\nnext line"`
-		frame := exchange(t, create+`"input":`+input+`}`)[0]
+		frame := exchange(t, "[]", create+`"input":`+input+`}`)[0]
 		requireCodexDeveloperInstructions(t, frame, 0, basePrompt)
 		items := gjson.GetBytes(frame, "input").Array()
 		require.Len(t, items, 2)
@@ -4939,7 +5016,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_CodexRawInstruct
 	})
 
 	t.Run("blank string input", func(t *testing.T) {
-		frame := exchange(t, create+`"input":" \t\n "}`)[0]
+		frame := exchange(t, "[]", create+`"input":" \t\n "}`)[0]
 		requireCodexDeveloperInstructions(t, frame, 0, basePrompt)
 		require.Len(t, gjson.GetBytes(frame, "input").Array(), 1)
 	})
@@ -5091,8 +5168,8 @@ func TestProxyResponsesWebSocketFromClient_PrevResponseRecoveryRewritesCodexInst
 		require.False(t, gjson.GetBytes(rewritten, "instructions").Exists())
 		items := gjson.GetBytes(rewritten, "input").Array()
 		require.Len(t, items, 4)
-		requireCodexDeveloperInstructions(t, rewritten, 0, "turn 2 rules")
-		requireCodexDeveloperInstructions(t, rewritten, 1, basePrompt)
+		requireCodexDeveloperInstructions(t, rewritten, 0, basePrompt)
+		requireCodexDeveloperInstructions(t, rewritten, 1, "turn 2 rules")
 		require.Equal(t, "seed", items[2].Get("content").String())
 		require.Equal(t, "follow-up", items[3].Get("content").String())
 	})
@@ -5243,8 +5320,8 @@ func TestProxyResponsesWebSocketFromClient_WebSearchActivationPreservesTurnInstr
 	require.False(t, gjson.GetBytes(rebuilt, "instructions").Exists())
 	items := gjson.GetBytes(rebuilt, "input").Array()
 	require.Len(t, items, 4)
-	requireCodexDeveloperInstructions(t, rebuilt, 0, "Follow new rules.")
-	requireCodexDeveloperInstructions(t, rebuilt, 1, basePrompt)
+	requireCodexDeveloperInstructions(t, rebuilt, 0, basePrompt)
+	requireCodexDeveloperInstructions(t, rebuilt, 1, "Follow new rules.")
 	require.Equal(t, "seed", items[2].Get("content").String())
 	require.Equal(t, "follow-up", items[3].Get("content").String())
 }

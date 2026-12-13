@@ -266,6 +266,7 @@ func prepareOpenAIWSHTTPBridgeBody(account *Account, payload []byte) ([]byte, er
 	delete(body, "previous_response_id")
 	deleteOpenAIResponsesNoneReasoningEffortFromObject(account, body)
 	if account != nil && account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
+		rewriteCodexSystemMessagesToDeveloper(body)
 		moveCodexInstructionsToInput(body, codexOutboundBasePrompt(account, firstNonEmptyString(body["model"])))
 	}
 	body["stream"] = true

@@ -2576,8 +2576,9 @@ func TestProxyResponsesWebSocketFromClient_HTTPBridgeFailoverDoesNotDuplicateIns
 
 	select {
 	case retryPayload := <-failoverCh:
-		require.False(t, gjson.GetBytes(retryPayload, "instructions").Exists())
-		require.Equal(t, 1, strings.Count(string(retryPayload), "turn 2 rules"))
+		require.Equal(t, "turn 2 rules", gjson.GetBytes(retryPayload, "instructions").String())
+		require.Len(t, gjson.GetBytes(retryPayload, "input").Array(), 1)
+		require.Equal(t, "second", gjson.GetBytes(retryPayload, "input.0.content").String())
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for failover payload")
 	}
@@ -2594,6 +2595,7 @@ func TestProxyResponsesWebSocketFromClient_HTTPBridgeFailoverDoesNotDuplicateIns
 	require.Equal(t, 1, strings.Count(string(finalBody), "turn 2 rules"))
 	requireCodexDeveloperInstructions(t, finalBody, 0, defaultCodexSynthInstructions(model))
 	requireCodexDeveloperInstructions(t, finalBody, 1, "turn 2 rules")
+	require.Len(t, gjson.GetBytes(finalBody, "input").Array(), 3)
 	require.Equal(t, "second", gjson.GetBytes(finalBody, "input.2.content").String())
 }
 
@@ -2602,8 +2604,8 @@ func TestOpenAIWSHTTPBridgeRawField(t *testing.T) {
 		body := []byte(`{"model":"gpt-5","tools":[{"type":"function","name":"exec_command"}],"input":[]}`)
 		raw, ok := openAIWSHTTPBridgeRawField(body, "tools")
 		require.True(t, ok)
+		clear(body)
 		require.Equal(t, `[{"type":"function","name":"exec_command"}]`, string(raw))
-		require.NotSame(t, &body[0], &raw[0])
 	})
 
 	t.Run("absent field returns false", func(t *testing.T) {

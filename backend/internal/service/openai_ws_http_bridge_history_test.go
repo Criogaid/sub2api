@@ -19,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -162,6 +163,85 @@ func TestOpenAIWSHTTPBridgeHistoryOverLimitReconnectsWithFullInput(t *testing.T)
 			require.Equal(t, processBytes, sharedResponsesWSBridgeHistory.bytes.Load())
 		})
 	}
+}
+
+func TestOpenAIWSHTTPBridgeFullReplayPrefixDoesNotInheritInstructions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const model = "gpt-6.3-astra"
+	const userA = `{"type":"message","role":"user","content":"A"}`
+	const userB = `{"type":"message","role":"user","content":"B"}`
+
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		bridgeHistoryTestResponse(http.StatusOK, bridgeHistoryTestCompleted("resp_first")),
+		bridgeHistoryTestResponse(http.StatusOK, bridgeHistoryTestCompleted("resp_second")),
+	}}
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.Enabled = true
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
+	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+	svc := &OpenAIGatewayService{
+		cfg: cfg, httpUpstream: upstream, cache: &stubGatewayCache{},
+		openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), toolCorrector: NewCodexToolCorrector(),
+	}
+	account := newTestOAuthAccount(73, map[string]any{
+		"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeHTTPBridge,
+	})
+
+	done := make(chan error, 1)
+	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_, firstMessage, err := conn.Read(r.Context())
+		if err != nil {
+			done <- err
+			return
+		}
+		ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ginCtx.Request = r
+		done <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "access-token", firstMessage, nil)
+	}))
+	defer wsServer.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
+	require.NoError(t, err)
+	defer func() { _ = client.CloseNow() }()
+
+	sendTurn := func(payload, responseID string) {
+		t.Helper()
+		require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(payload)))
+		_, frame, err := client.Read(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "response.completed", gjson.GetBytes(frame, "type").String())
+		require.Equal(t, responseID, gjson.GetBytes(frame, "response.id").String())
+	}
+	sendTurn(`{"type":"response.create","model":"`+model+`","instructions":"first turn rules","input":[`+userA+`]}`, "resp_first")
+	sendTurn(`{"type":"response.create","model":"`+model+`","previous_response_id":"resp_first","input":[`+userA+`,`+userB+`]}`, "resp_second")
+
+	require.NoError(t, client.Close(coderws.StatusNormalClosure, "done"))
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for bridge to return")
+	}
+
+	require.Len(t, upstream.bodies, 2)
+	requireCodexDeveloperInstructions(t, upstream.bodies[0], 1, "first turn rules")
+	secondBody := upstream.bodies[1]
+	require.False(t, gjson.GetBytes(secondBody, "previous_response_id").Exists())
+	assert.JSONEq(t, `["A","B"]`, gjson.GetBytes(secondBody, `input.#(role=="user")#.content`).Raw)
+	assert.Zero(t, strings.Count(string(secondBody), "first turn rules"), "previous turn instructions carried over")
+	requireCodexDeveloperInstructions(t, secondBody, 0, defaultCodexSynthInstructions(model))
+	require.Equal(t, 3, len(gjson.GetBytes(secondBody, "input").Array()))
 }
 
 func bridgeHistoryTestResponse(status int, body string) *http.Response {
