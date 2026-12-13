@@ -21,7 +21,7 @@ const (
 var openAIResponsesInstructionsFieldMarker = []byte(`"instructions"`)
 
 type openAIResponsesClientInstructions struct {
-	// raw 是客户端 instructions 压缩成单行后的 JSON；未传时为空串。
+	// raw 是客户端 instructions 压缩成单行后的 JSON；缺失值按账号和路径登记。
 	// 单行保证还原值写回 SSE data 行时不会拆帧。
 	raw string
 }
@@ -55,7 +55,7 @@ func syncOpenAIResponsesInstructionsEchoRaw(c *gin.Context, hasInstructions bool
 
 // rememberOpenAIResponsesClientInstructions 记录本次转发尝试的客户端原始
 // instructions，并清空还原值，使未登记上游请求体的转发分支不做还原。
-func rememberOpenAIResponsesClientInstructions(c *gin.Context, body []byte) {
+func rememberOpenAIResponsesClientInstructions(c *gin.Context, body []byte, account *Account) {
 	if c == nil {
 		return
 	}
@@ -64,6 +64,9 @@ func rememberOpenAIResponsesClientInstructions(c *gin.Context, body []byte) {
 		if value := gjson.GetBytes(body, "instructions"); value.Exists() {
 			raw = compactOpenAIResponsesInstructionsRaw(value.Raw)
 		}
+	}
+	if raw == "" && account.IsOpenAIOAuthLike() && !isOpenAIResponsesCompactPath(c) {
+		raw = "null"
 	}
 	c.Set(openAIResponsesClientInstructionsKey, openAIResponsesClientInstructions{raw: raw})
 	c.Set(openAIResponsesInstructionsEchoRestoreKey, "")

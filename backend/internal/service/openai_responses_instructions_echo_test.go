@@ -92,11 +92,11 @@ func TestOpenAIResponsesInstructionsEchoRestoreHelpers(t *testing.T) {
 		{name: "escaped spelling of same text keeps upstream echo", clientBody: `{"instructions":"a\/b"}`, upstream: `{"instructions":"a/b"}`, wantRestore: ""},
 		{name: "reformatted object keeps upstream echo", clientBody: "{\"instructions\": {\n  \"k\": [1, 2]\n}}", upstream: `{"instructions":{"k":[1,2]}}`, wantRestore: ""},
 		{name: "multi-line object then injected restores single line", clientBody: "{\"instructions\": [\n  {\"role\": \"developer\", \"content\": \"x\"}\n]}", upstream: `{"instructions":"injected"}`, wantRestore: `[{"role":"developer","content":"x"}]`},
-		{name: "missing on both sides keeps upstream echo", clientBody: `{"model":"m"}`, upstream: `{"model":"m"}`, wantRestore: ""},
+		{name: "missing on both sides restores null", clientBody: `{"model":"m"}`, upstream: `{"model":"m"}`, wantRestore: "null"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			rememberOpenAIResponsesClientInstructions(c, []byte(tt.clientBody))
+			rememberOpenAIResponsesClientInstructions(c, []byte(tt.clientBody), instructionsEchoOAuthAccount(false))
 			syncOpenAIResponsesInstructionsEcho(c, []byte(tt.upstream))
 			require.Equal(t, tt.wantRestore, openAIResponsesInstructionsEchoRestoreValue(c))
 		})
@@ -107,7 +107,7 @@ func TestOpenAIResponsesInstructionsEchoRestoreHelpers(t *testing.T) {
 	delta := []byte(`{"type":"response.output_text.delta","delta":"the word \"instructions\" in text"}`)
 	require.Equal(t, event, restoreOpenAIResponsesInstructionsEchoInEvent(c, event), "unregistered context must not rewrite")
 
-	rememberOpenAIResponsesClientInstructions(c, []byte(`{"model":"m"}`))
+	rememberOpenAIResponsesClientInstructions(c, []byte(`{"model":"m"}`), instructionsEchoOAuthAccount(false))
 	syncOpenAIResponsesInstructionsEcho(c, []byte(`{"instructions":"injected"}`))
 	require.JSONEq(t, `{"type":"response.created","response":{"id":"r","instructions":null}}`, string(restoreOpenAIResponsesInstructionsEchoInEvent(c, event)))
 	require.Equal(t, delta, restoreOpenAIResponsesInstructionsEchoInEvent(c, delta))
@@ -118,8 +118,35 @@ func TestOpenAIResponsesInstructionsEchoRestoreHelpers(t *testing.T) {
 	require.Contains(t, restoredSSE, `"instructions":null`)
 	require.Contains(t, restoredSSE, string(delta))
 
-	rememberOpenAIResponsesClientInstructions(c, []byte(`{"model":"m"}`))
+	rememberOpenAIResponsesClientInstructions(c, []byte(`{"model":"m"}`), instructionsEchoOAuthAccount(false))
 	require.Equal(t, event, restoreOpenAIResponsesInstructionsEchoInEvent(c, event), "a new attempt clears the previous restore value")
+}
+
+func TestOpenAIResponsesMissingInstructionsScope(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name        string
+		accountType string
+		path        string
+		want        string
+	}{
+		{"oauth", AccountTypeOAuth, "/v1/responses", "null"},
+		{"setup token", AccountTypeSetupToken, "/v1/responses", "null"},
+		{"api key", AccountTypeAPIKey, "/v1/responses", ""},
+		{"compact", AccountTypeOAuth, "/v1/responses/compact", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, nil)
+			account := instructionsEchoOAuthAccount(false)
+			account.Type = tc.accountType
+			rememberOpenAIResponsesClientInstructions(c, []byte(`{"model":"m"}`), account)
+			syncOpenAIResponsesInstructionsEcho(c, []byte(`{"model":"m"}`))
+			require.Equal(t, tc.want, openAIResponsesInstructionsEchoRestoreValue(c))
+			syncOpenAIResponsesInstructionsEchoRaw(c, false, "")
+			require.Equal(t, tc.want, openAIResponsesInstructionsEchoRestoreValue(c))
+		})
+	}
 }
 
 func TestOpenAIGatewayService_OAuthPassthrough_CodexInstructionsEcho(t *testing.T) {
@@ -147,7 +174,7 @@ func TestOpenAIGatewayService_OAuthPassthrough_CodexInstructionsEcho(t *testing.
 				body += `,"instructions":` + tc.raw
 				wantEcho = tc.raw
 			}
-			upstream := instructionsEchoUpstream("null")
+			upstream := instructionsEchoUpstream(`"` + instructionsEchoMarker + `"`)
 			result, rec, err := instructionsEchoForward(t, instructionsEchoOAuthAccount(true), upstream, body+"}")
 			require.NoError(t, err)
 			require.NotNil(t, result)
@@ -271,7 +298,7 @@ func TestOpenAIGatewayService_OAuthResponses_KeepsClientCodexBasePromptWithoutDe
 		{"explicit blank", false, `"   "`, `"   "`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			upstream := instructionsEchoUpstream("null")
+			upstream := instructionsEchoUpstream(`"` + instructionsEchoMarker + `"`)
 			body := `{"model":"gpt-5.3-codex","stream":true,"input":` + input
 			if tc.instructionsRaw != "" {
 				body += `,"instructions":` + tc.instructionsRaw
@@ -280,7 +307,30 @@ func TestOpenAIGatewayService_OAuthResponses_KeepsClientCodexBasePromptWithoutDe
 			require.NoError(t, err)
 			require.False(t, gjson.GetBytes(upstream.lastBody, "instructions").Exists())
 			require.JSONEq(t, input, gjson.GetBytes(upstream.lastBody, "input").Raw)
+			require.Equal(t, tc.wantEchoRaw, sseResponseInstructions(t, rec.Body.String(), "response.created").Raw)
 			require.Equal(t, tc.wantEchoRaw, sseResponseInstructions(t, rec.Body.String(), "response.completed").Raw)
 		})
+	}
+}
+
+func TestOpenAIGatewayService_OAuthResponses_MissingInstructionsEcho(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(strconv.FormatBool(passthrough)+"/"+strconv.FormatBool(stream), func(t *testing.T) {
+				upstream := instructionsEchoUpstream(`"` + instructionsEchoMarker + `"`)
+				body := `{"model":"gpt-6.1-sol","stream":` + strconv.FormatBool(stream) + `,"input":[{"type":"message","role":"user","content":"Hi"}]}`
+				_, rec, err := instructionsEchoForward(t, instructionsEchoOAuthAccount(passthrough), upstream, body)
+				require.NoError(t, err)
+				require.False(t, gjson.GetBytes(upstream.lastBody, "instructions").Exists())
+				requireCodexDeveloperInstructions(t, upstream.lastBody, 0, defaultCodexSynthInstructions("gpt-6.1-sol"))
+				if stream {
+					for _, event := range []string{"response.created", "response.completed"} {
+						require.Equal(t, "null", sseResponseInstructions(t, rec.Body.String(), event).Raw)
+					}
+				} else {
+					require.Equal(t, "null", gjson.Get(rec.Body.String(), "instructions").Raw)
+				}
+			})
+		}
 	}
 }
