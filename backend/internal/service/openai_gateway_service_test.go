@@ -2347,7 +2347,7 @@ func TestOpenAIStreamingNormalizesTerminalOutputFromDeltas(t *testing.T) {
 			"",
 			`data: {"type":"response.output_text.delta","delta":"pon"}`,
 			"",
-			`data: {"type":"response.output_text.delta","delta":"g"}`,
+			`data: {"type":"response.output_text.delta","delta":"g","data":[{"b64_json":"aGk="}]}`,
 			"",
 			`data: {"type":"response.completed","response":{"id":"resp_sdk_parse","status":"completed","output":null,"usage":{"input_tokens":1,"output_tokens":1}}}`,
 			"",
@@ -2358,6 +2358,7 @@ func TestOpenAIStreamingNormalizesTerminalOutputFromDeltas(t *testing.T) {
 	result, err := svc.handleStreamingResponse(c.Request.Context(), resp, c, &Account{ID: 1, Platform: PlatformOpenAI, Name: "acc"}, time.Now(), "model", "model")
 	require.NoError(t, err)
 	require.NotNil(t, result)
+	require.Equal(t, 1, result.imageCount)
 
 	terminalType, terminalPayload, ok := extractOpenAISSETerminalEvent(rec.Body.String())
 	require.True(t, ok)
