@@ -1,13 +1,50 @@
 package service
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	coderws "github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCoderOpenAIWSClientConnRawMessage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := coderws.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		kind, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		if err := conn.Write(ctx, kind, data); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	conn, _, err := coderws.Dial(ctx, "ws"+server.URL[len("http"):], nil)
+	require.NoError(t, err)
+	defer conn.CloseNow()
+	client := &coderOpenAIWSClientConn{conn: conn}
+	require.Error(t, client.WriteJSON(ctx, json.RawMessage(`{"bad":`)))
+	raw := json.RawMessage(`{ "n":9007199254740993, "text":"<中文>&\u0061" }`)
+	require.NoError(t, client.WriteJSON(ctx, raw))
+	kind, data, err := conn.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, coderws.MessageText, kind)
+	require.Equal(t, []byte(raw), data)
+}
 
 func TestCoderOpenAIWSClientDialer_ProxyHTTPClientReuse(t *testing.T) {
 	dialer := newDefaultOpenAIWSClientDialer()

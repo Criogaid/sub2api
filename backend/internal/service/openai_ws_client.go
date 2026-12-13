@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,10 +12,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	coderws "github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/tidwall/gjson"
 )
 
 const openAIWSMessageReadLimitBytes int64 = 16 * 1024 * 1024
@@ -308,6 +311,10 @@ func (c *coderOpenAIWSClientConn) WriteJSON(ctx context.Context, value any) erro
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	// 入站转发传入完整 JSON 帧。原样保留数字、空白与转义，其余值沿用编码器的校验和错误处理。
+	if raw, ok := value.(json.RawMessage); ok && utf8.Valid(raw) && gjson.ValidBytes(raw) {
+		return c.conn.Write(ctx, coderws.MessageText, raw)
 	}
 	return wsjson.Write(ctx, c.conn, value)
 }
