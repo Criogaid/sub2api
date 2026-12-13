@@ -254,6 +254,23 @@ func skipOpenAIWSJSONValue(payload []byte, i int) int {
 }
 
 func prepareOpenAIWSHTTPBridgeBody(account *Account, payload []byte) ([]byte, error) {
+	// OAuth 保留 reasoning.effort。将 WS 专用字段一次移除，再按无父响应的请求组装指令。
+	// 重复键沿用 map 解码的末值语义。
+	if account.IsOpenAIOAuthLike() && json.Valid(payload) {
+		root := parseRawJSONView(payload)
+		if root.IsObject() && !hasDuplicateJSONObjectKeys(root) {
+			view := openAIRequestView{body: payload}
+			view.MarkPatchDelete("type")
+			view.MarkPatchDelete("generate")
+			view.MarkPatchDelete("previous_response_id")
+			view.MarkPatchSet("stream", true)
+			raw, err := view.materializePatches()
+			if err != nil {
+				return nil, err
+			}
+			return rewriteCodexInstructionsRaw(account, raw)
+		}
+	}
 	var body map[string]any
 	if err := decodeOpenAIJSONUseNumber(payload, &body); err != nil {
 		return nil, err

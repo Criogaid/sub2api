@@ -31,6 +31,25 @@ func TestResolveOpenAIWSClientFirstMessageTimeout(t *testing.T) {
 	require.Equal(t, 120*time.Second, ResolveOpenAIWSClientFirstMessageTimeout(cfg))
 }
 
+func TestPrepareOpenAIWSHTTPBridgeBodyOAuthRaw(t *testing.T) {
+	account := newTestOAuthAccount(7202, nil)
+	const user = `{"role":"user", "content":"\u0068ello"}`
+	body, err := prepareOpenAIWSHTTPBridgeBody(account, []byte(`{"type":"response.create","stream":false,"generate":false,"previous_response_id":"resp_1","model":"gpt-5.5","reasoning":{"effort":"none"},"input":[`+user+`]}`))
+	require.NoError(t, err)
+	require.Equal(t, user, gjson.GetBytes(body, "input.1").Raw)
+	require.Equal(t, "none", gjson.GetBytes(body, "reasoning.effort").String())
+	require.True(t, gjson.GetBytes(body, "stream").Bool())
+	for _, key := range []string{"type", "generate", "previous_response_id"} {
+		require.False(t, gjson.GetBytes(body, key).Exists())
+	}
+	body, err = prepareOpenAIWSHTTPBridgeBody(account, []byte(`{"type":"response.create","type":"response.create","input":"first","input":"last"}`))
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(body, "type").Exists())
+	require.Equal(t, "last", gjson.GetBytes(body, "input.1.content").String())
+	_, err = prepareOpenAIWSHTTPBridgeBody(account, []byte(`{"type":"response.create"}{}`))
+	require.Error(t, err)
+}
+
 func TestPrepareOpenAIWSHTTPBridgeBodyStripsWSFields(t *testing.T) {
 	body, err := prepareOpenAIWSHTTPBridgeBody(nil, []byte(`{"type":"response.create","generate":true,"model":"gpt-5","stream":false,"previous_response_id":"resp_prev","input":"hi","sequence":900719925474099312345}`))
 	require.NoError(t, err)
