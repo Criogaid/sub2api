@@ -1958,6 +1958,31 @@ func newOpenAIWSHandlerTestServer(t *testing.T, h *OpenAIGatewayHandler, subject
 	return httptest.NewServer(router)
 }
 
+func TestOpenAIWSNativeCompactionPerTurn(t *testing.T) {
+	const chat = `{"type":"response.create","model":"gpt-5.6-sol","input":[{"role":"user","content":"hello"}]}`
+	const compact = `{"type":"response.create","model":"gpt-5.6-sol","input":[{"type":"compaction_trigger"}]}`
+	for _, mode := range []string{service.OpenAIWSIngressModePassthrough, service.OpenAIWSIngressModeCtxPool} {
+		t.Run(mode, func(t *testing.T) {
+			got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+				ingressMode:   mode,
+				firstPayload:  chat,
+				midPayload:    compact,
+				secondPayload: chat,
+			})
+			require.Len(t, got.logs, 3)
+			require.False(t, got.logs[0].NativeCompactionV2)
+			require.True(t, got.logs[1].NativeCompactionV2)
+			require.False(t, got.logs[2].NativeCompactionV2)
+
+			first := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+				ingressMode:  mode,
+				firstPayload: compact,
+			})
+			require.True(t, first.log.NativeCompactionV2)
+		})
+	}
+}
+
 type openAIResponsesWSUsageLogCase struct {
 	simpleModeRejectAtRead int64
 	compositeResolver      *service.CompositeRouteResolver
